@@ -1,0 +1,3 @@
+[submodule "web/vendor/chat-components"]
+	path = web/vendor/chat-components
+	url = https://github.com/xinjiyuan97/ChatUIComponent

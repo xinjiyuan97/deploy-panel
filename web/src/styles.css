@@ -1,0 +1,119 @@
+@import 'tailwindcss';
+
+/* The chat component library's design tokens. Importing tokens.css (rather than
+ * its pre-built style.css) lets our Tailwind build generate its utilities once
+ * instead of shipping a second, duplicated copy. */
+@import '../vendor/chat-components/packages/ui/src/styles/tokens.css';
+
+/* Tailwind only emits classes it can see. The chat components live outside our
+ * src tree, so point the scanner at them explicitly. */
+@source '../vendor/chat-components/packages/ui/src';
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* The panel reuses the library's palette so the chat page does not look like a
+ * different product bolted on. Everything below is an alias, not a new colour. */
+@theme {
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+  }
+
+  .dark {
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background: var(--color-cc-canvas);
+    color: var(--color-cc-fg);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* A focus ring that is visible on both themes without being a browser default
+   * blue rectangle over a rounded card. */
+  :focus-visible {
+    outline: 2px solid var(--color-cc-accent);
+    outline-offset: 2px;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: color-mix(in oklch, var(--color-cc-border-strong) 70%, transparent);
+    border: 2px solid transparent;
+    background-clip: content-box;
+    border-radius: 6px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--color-cc-border-strong);
+    background-clip: content-box;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+@layer components {
+  /* Shared surface treatment. Defined once here rather than repeated as a
+   * className string in fifteen files. */
+  .panel-card {
+    @apply rounded-cc-md border border-cc-border bg-cc-surface;
+  }
+
+  .panel-input {
+    @apply w-full rounded-cc-sm border border-cc-border bg-cc-surface px-3 py-2 text-sm
+      text-cc-fg outline-none transition-colors
+      placeholder:text-cc-faint focus:border-cc-accent
+      disabled:cursor-not-allowed disabled:bg-cc-subtle disabled:text-cc-faint;
+  }
+
+  .panel-label {
+    @apply mb-1.5 block text-xs font-medium text-cc-muted;
+  }
+
+  .panel-table {
+    @apply w-full border-collapse text-sm;
+  }
+
+  .panel-table th {
+    @apply border-b border-cc-border px-3 py-2 text-left text-xs font-medium text-cc-muted;
+  }
+
+  .panel-table td {
+    @apply border-b border-cc-border px-3 py-2.5 align-middle text-cc-fg;
+  }
+
+  .panel-table tbody tr:last-child td {
+    @apply border-b-0;
+  }
+}
+
+/* xterm ships its own stylesheet; these overrides make it sit inside a card
+ * instead of assuming it owns the viewport. */
+.xterm {
+  padding: 12px;
+  height: 100%;
+}
+
+.xterm-viewport {
+  background-color: transparent !important;
+}

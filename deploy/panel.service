@@ -1,0 +1,58 @@
+# 控制面板自身的 systemd unit。
+#
+# 面板需要读写 /etc/nginx、调用 systemctl、并打开 PTY，因此默认以 root 运行。
+# 下面开着几项在这种前提下仍然有意义的加固（NoNewPrivileges 会破坏 sudo，
+# ProtectSystem 会挡住 /etc/nginx 的写入，所以都没有开——注释里说明了原因）。
+
+[Unit]
+Description=轻量级服务器控制面板
+Documentation=https://github.com/xinjiyuan97/deployment
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/panel -config /etc/panel/config.json
+ExecReload=/bin/kill -HUP $MAINPID
+
+Restart=always
+RestartSec=3
+StartLimitBurst=5
+StartLimitIntervalSec=60
+
+# 面板生成的业务 unit 是独立的服务，不属于本单元的 cgroup；
+# 因此面板重启、崩溃、升级都不会影响已部署的业务进程。
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+StateDirectory=panel
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/panel
+
+# 这些是安全的：面板不需要新的特权目录，也不需要访问其他用户的 home。
+PrivateTmp=true
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=false
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+
+# 故意没有开启的项，改之前请先想清楚：
+#   NoNewPrivileges=true   —— 非 root 部署时依赖 sudo 调 nginx/systemctl，会被它挡住
+#   ProtectSystem=strict   —— 会让 /etc/nginx 与 /etc/systemd/system 变成只读
+#   PrivateDevices=true    —— 会拿掉 /dev/ptmx，web 终端直接失效
+
+LimitNOFILE=65535
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=panel
+
+# 首次启动可以用这两个变量免去在浏览器里初始化；创建完账号后请删掉它们。
+# Environment=PANEL_ADMIN_USER=admin
+# Environment=PANEL_ADMIN_PASSWORD=
+
+[Install]
+WantedBy=multi-user.target

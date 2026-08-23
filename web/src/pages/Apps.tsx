@@ -1,0 +1,280 @@
+import { ArrowRight, Package, Plus } from 'lucide-react'
+import { useState } from 'react'
+import { Link } from 'react-router-dom'
+
+import { Page } from '@/components/Layout'
+import { SlotBadge, WeightBar } from '@/components/SlotBits'
+import { Badge, Button, Card, EmptyState, ErrorNote, Field, Input, Loading, Modal, Textarea, Toggle } from '@/components/ui'
+import { api, type AppView } from '@/lib/api'
+import { useToast } from '@/lib/toast'
+import { useResource } from '@/lib/useResource'
+
+export default function AppsPage() {
+  const toast = useToast()
+  const apps = useResource(() => api.apps.list(), [], { pollMs: 10000 })
+  const [showCreate, setShowCreate] = useState(false)
+
+  if (apps.initial) return <Loading />
+
+  const list = apps.data?.apps ?? []
+
+  return (
+    <Page
+      title="服务部署"
+      wide
+      description="每个应用有蓝绿两个槽位常驻运行，新版本先部署到空闲槽位，再按百分比把流量切过去。"
+      actions={
+        <Button variant="primary" icon={<Plus size={14} />} onClick={() => setShowCreate(true)}>
+          新建应用
+        </Button>
+      }
+    >
+      {apps.error && <ErrorNote>{apps.error}</ErrorNote>}
+
+      {list.length === 0 ? (
+        <Card>
+          <EmptyState
+            icon={<Package size={26} />}
+            title="还没有应用"
+            description="新建一个应用后，面板会为它分配蓝绿两个端口、生成 systemd unit，并托管对应的 nginx upstream。"
+            action={
+              <Button variant="primary" icon={<Plus size={14} />} onClick={() => setShowCreate(true)}>
+                新建应用
+              </Button>
+            }
+          />
+        </Card>
+      ) : (
+        <div className="grid gap-3">
+          {list.map((view) => (
+            <AppRow key={view.app.id} view={view} />
+          ))}
+        </div>
+      )}
+
+      <CreateAppModal
+        open={showCreate}
+        onClose={() => setShowCreate(false)}
+        onCreated={async () => {
+          setShowCreate(false)
+          await apps.reload()
+          toast.success('应用已创建')
+        }}
+      />
+    </Page>
+  )
+}
+
+function AppRow({ view }: { view: AppView }) {
+  const { app, slots } = view
+  const canary = slots.find((s) => !s.is_active)
+  const stable = slots.find((s) => s.is_active)
+
+  return (
+    <Link
+      to={`/apps/${encodeURIComponent(app.name)}`}
+      className="panel-card block p-4 transition-colors hover:border-cc-border-strong"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="text-sm font-medium text-cc-fg">{app.name}</span>
+            {app.canary_weight > 0 && <Badge tone="warning">灰度中 {app.canary_weight}%</Badge>}
+            {!app.manage_nginx && <Badge>未托管 nginx</Badge>}
+          </div>
+          <p className="mt-0.5 truncate text-xs text-cc-muted">
+            {app.description || app.domain || `upstream ${app.upstream_name}`}
+          </p>
+        </div>
+        <ArrowRight size={15} className="mt-1 shrink-0 text-cc-faint" />
+      </div>
+
+      <div className="mt-3">
+        <WeightBar
+          stableSlot={app.active_slot}
+          canaryWeight={app.canary_weight}
+          stableVersion={stable?.release?.version}
+          canaryVersion={canary?.release?.version}
+        />
+      </div>
+
+      <div className="mt-3 flex flex-wrap gap-2">
+        {slots.map((slot) => (
+          <SlotBadge key={slot.slot} slot={slot} />
+        ))}
+      </div>
+    </Link>
+  )
+}
+
+function CreateAppModal({
+  open,
+  onClose,
+  onCreated,
+}: {
+  open: boolean
+  onClose: () => void
+  onCreated: () => void | Promise<void>
+}) {
+  const toast = useToast()
+  const [busy, setBusy] = useState(false)
+  const [form, setForm] = useState({
+    name: '',
+    description: '',
+    domain: '',
+    exec_args: '',
+    env: '',
+    workdir: '',
+    port_env: 'PORT',
+    health_path: '/healthz',
+    upstream_name: '',
+    canary_header: 'X-Canary',
+    manage_nginx: true,
+  })
+
+  const set = <K extends keyof typeof form,>(key: K, value: (typeof form)[K]) =>
+    setForm((prev) => ({ ...prev, [key]: value }))
+
+  async function submit() {
+    setBusy(true)
+    try {
+      await api.apps.create(form)
+      await onCreated()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '创建失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="新建应用"
+      description="面板会自动分配两个空闲端口作为蓝绿槽位"
+      width="max-w-2xl"
+      footer={
+        <>
+          <Button onClick={onClose}>取消</Button>
+          <Button variant="primary" loading={busy} onClick={submit} disabled={!form.name.trim()}>
+            创建
+          </Button>
+        </>
+      }
+    >
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Field
+          label="应用名 *"
+          hint="小写字母、数字、连字符；会用于 systemd unit 名和 nginx 文件名"
+        >
+          <Input
+            value={form.name}
+            onChange={(e) => set('name', e.target.value)}
+            placeholder="my-api"
+            className="font-mono"
+            autoFocus
+          />
+        </Field>
+
+        <Field label="描述">
+          <Input
+            value={form.description}
+            onChange={(e) => set('description', e.target.value)}
+            placeholder="订单服务"
+          />
+        </Field>
+
+        <Field label="域名" hint="填了就由面板生成完整的 server 块；留空则只生成 upstream">
+          <Input
+            value={form.domain}
+            onChange={(e) => set('domain', e.target.value)}
+            placeholder="api.example.com"
+            className="font-mono"
+          />
+        </Field>
+
+        <Field label="upstream 名称" hint="留空则用 <应用名>_backend">
+          <Input
+            value={form.upstream_name}
+            onChange={(e) => set('upstream_name', e.target.value)}
+            placeholder="自动生成"
+            className="font-mono"
+          />
+        </Field>
+
+        <Field
+          label="端口环境变量"
+          hint="面板把分配到的端口通过这个变量传给你的程序"
+        >
+          <Input
+            value={form.port_env}
+            onChange={(e) => set('port_env', e.target.value)}
+            className="font-mono"
+          />
+        </Field>
+
+        <Field label="健康检查路径" hint="留空则部署后不做探活，直接切流量">
+          <Input
+            value={form.health_path}
+            onChange={(e) => set('health_path', e.target.value)}
+            placeholder="/healthz"
+            className="font-mono"
+          />
+        </Field>
+
+        <Field label="启动参数" hint="追加在二进制路径之后">
+          <Input
+            value={form.exec_args}
+            onChange={(e) => set('exec_args', e.target.value)}
+            placeholder="--config /etc/my-api.yaml"
+            className="font-mono"
+          />
+        </Field>
+
+        <Field label="工作目录" hint="留空则用二进制所在目录">
+          <Input
+            value={form.workdir}
+            onChange={(e) => set('workdir', e.target.value)}
+            placeholder="/var/lib/my-api"
+            className="font-mono"
+          />
+        </Field>
+
+        <Field
+          label="环境变量"
+          hint="每行一个 KEY=VALUE，会写入 systemd 的 EnvironmentFile"
+          className="sm:col-span-2"
+        >
+          <Textarea
+            value={form.env}
+            onChange={(e) => set('env', e.target.value)}
+            rows={4}
+            placeholder={'LOG_LEVEL=info\nDATABASE_URL=postgres://…'}
+          />
+        </Field>
+
+        <Field
+          label="灰度请求头"
+          hint="带上这个头的请求会强制打到灰度实例，方便上线前定向验证。仅在面板托管 server 块时生效"
+        >
+          <Input
+            value={form.canary_header}
+            onChange={(e) => set('canary_header', e.target.value)}
+            placeholder="X-Canary"
+            className="font-mono"
+          />
+        </Field>
+
+        <div className="flex items-end pb-1">
+          <Toggle
+            checked={form.manage_nginx}
+            onChange={(v) => set('manage_nginx', v)}
+            label="由面板托管 nginx 配置"
+            hint="关闭后不会生成 upstream，也就无法调整灰度权重"
+          />
+        </div>
+      </div>
+    </Modal>
+  )
+}

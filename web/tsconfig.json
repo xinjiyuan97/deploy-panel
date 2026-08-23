@@ -1,0 +1,35 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "skipLibCheck": true,
+
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "noEmit": true,
+    "jsx": "react-jsx",
+
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "verbatimModuleSyntax": true,
+
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"],
+      "@agent-chat/core": ["./vendor/chat-components/packages/core/src/index.ts"],
+      "@agent-chat/a2ui": ["./vendor/chat-components/packages/a2ui/src/index.ts"],
+      "@agent-chat/ui": ["./vendor/chat-components/packages/ui/src/index.ts"],
+      "@agent-chat/ui/a2ui-registry": [
+        "./vendor/chat-components/packages/ui/src/a2ui-registry/index.ts"
+      ]
+    }
+  },
+  "include": ["src", "vite.config.ts"]
+}

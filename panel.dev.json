@@ -1,0 +1,35 @@
+{
+  "_comment": "本地开发用配置（make dev）。nginx 与 systemctl 都被替换成 /usr/bin/true，所以在没有装 nginx 的机器上也能把界面全部点一遍。",
+
+  "listen": "127.0.0.1:8088",
+  "data_dir": ".dev-data",
+
+  "nginx": {
+    "bin": "/usr/bin/true",
+    "main_conf": "",
+    "managed_dirs": [".dev-data/nginx"],
+    "canary_dir": ".dev-data/nginx",
+    "test_cmd": ["/usr/bin/true"],
+    "reload_cmd": ["/usr/bin/true"]
+  },
+
+  "deploy": {
+    "root": ".dev-data/apps",
+    "systemd_dir": ".dev-data/systemd",
+    "systemctl_bin": "/usr/bin/true",
+    "journalctl_bin": "/bin/echo",
+    "max_upload_bytes": 104857600,
+    "port_range_start": 19000,
+    "port_range_end": 19099
+  },
+
+  "terminal": {
+    "enabled": true,
+    "idle_timeout": "30m"
+  },
+
+  "session": {
+    "ttl": "24h",
+    "cookie_secure": false
+  }
+}

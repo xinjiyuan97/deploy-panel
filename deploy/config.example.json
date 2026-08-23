@@ -1,0 +1,51 @@
+{
+  "_comment": "控制面板配置。所有字段都有默认值，只写你要改的那些即可。修改后需要重启面板。",
+
+  "listen": "127.0.0.1:8088",
+  "data_dir": "/var/lib/panel",
+
+  "nginx": {
+    "_comment": "managed_dirs 之外的路径，面板一律拒绝读写。main_conf 只读，用于 nginx -t。",
+    "bin": "nginx",
+    "main_conf": "/etc/nginx/nginx.conf",
+    "managed_dirs": [
+      "/etc/nginx/conf.d",
+      "/etc/nginx/sites-available",
+      "/etc/nginx/sites-enabled"
+    ],
+    "canary_dir": "/etc/nginx/conf.d",
+
+    "_comment_sudo": "非 root 运行时，把下面两条换成 sudoers 白名单里的具体命令：",
+    "_example_test_cmd": ["sudo", "-n", "/usr/sbin/nginx", "-t"],
+    "_example_reload_cmd": ["sudo", "-n", "/usr/sbin/nginx", "-s", "reload"]
+  },
+
+  "deploy": {
+    "_comment": "port_range 是蓝绿槽位的端口池，每个应用占两个。",
+    "root": "/var/lib/panel/apps",
+    "systemd_dir": "/etc/systemd/system",
+    "run_as_user": "",
+    "run_as_group": "",
+    "systemctl_bin": "systemctl",
+    "journalctl_bin": "journalctl",
+    "max_upload_bytes": 536870912,
+    "port_range_start": 19000,
+    "port_range_end": 19999
+  },
+
+  "terminal": {
+    "_comment": "面板里最危险的一块。不需要就把 enabled 设为 false，整个路由都不会注册。",
+    "enabled": true,
+    "shell": "/bin/bash",
+    "args": ["-l"],
+    "idle_timeout": "30m",
+    "scrollback_bytes": 262144
+  },
+
+  "session": {
+    "_comment": "cookie_secure 只有在通过 HTTPS 访问时才能是 true，否则浏览器不会回传 cookie。",
+    "ttl": "12h",
+    "cookie_secure": true,
+    "cookie_name": "panel_session"
+  }
+}
