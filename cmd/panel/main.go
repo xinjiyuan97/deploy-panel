@@ -112,6 +112,10 @@ func run() error {
 		logger.Warn("启动定时任务调度器时有问题", "error", err)
 	}
 	defer sched.Stop()
+	// Terminal sessions hold live PTYs and process groups. They were started
+	// with Setsid, so without this they would outlive the panel as orphans that
+	// nobody can ever reattach to.
+	defer termSvc.Shutdown()
 
 	go purgeSessions(ctx, db, logger)
 

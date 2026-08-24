@@ -34,12 +34,19 @@
   },
 
   "terminal": {
-    "_comment": "面板里最危险的一块。不需要就把 enabled 设为 false，整个路由都不会注册。",
+    "_comment": "面板里最危险的一块。不需要就把 enabled 设为 false。",
     "enabled": true,
     "shell": "/bin/bash",
     "args": ["-l"],
-    "idle_timeout": "30m",
-    "scrollback_bytes": 262144
+
+    "_comment_persist": "会话在服务端常驻，断开连接不会中断里面的命令。detached_timeout 是无人连接且无输出多久后回收，设为 0 则永不回收（不建议：等于泄漏一个 root shell）。",
+    "detached_timeout": "24h",
+    "max_sessions": 10,
+    "scrollback_bytes": 262144,
+
+    "_comment_tmux": "想让 shell 连面板重启都活下来，就把 shell 换成 tmux。{{session}} 会被替换成面板的会话 id，保证每个标签页对应一个独立的 tmux 会话：",
+    "_example_shell": "tmux",
+    "_example_args": ["new-session", "-A", "-s", "panel-{{session}}"]
   },
 
   "session": {

@@ -51,36 +51,6 @@ func (s *Store) TouchConversation(ctx context.Context, id, title string) error {
 	return err
 }
 
-func (s *Store) RenameConversation(ctx context.Context, id, title string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE agent_conversations SET title = ?, updated_at = ? WHERE id = ?`, title, now(), id)
-	return err
-}
-
-func (s *Store) ListConversations(ctx context.Context, limit int) ([]Conversation, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, title, agent_id, created_at, updated_at FROM agent_conversations ORDER BY updated_at DESC LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := []Conversation{}
-	for rows.Next() {
-		var c Conversation
-		var created, updated string
-		if err := rows.Scan(&c.ID, &c.Title, &c.AgentID, &created, &updated); err != nil {
-			return nil, err
-		}
-		c.CreatedAt = parseTime(created)
-		c.UpdatedAt = parseTime(updated)
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-
 func (s *Store) ConversationByID(ctx context.Context, id string) (*Conversation, error) {
 	var c Conversation
 	var created, updated string

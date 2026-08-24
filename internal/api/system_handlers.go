@@ -127,8 +127,57 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 
 // ---------------------------------------------------------------- terminal
 
-func (s *Server) handleTerminal(w http.ResponseWriter, r *http.Request) {
-	s.terminal.Handle(w, r, auth.Actor(r.Context()))
+func (s *Server) handleListTerminalSessions(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sessions": s.terminal.List(),
+		"enabled":  s.terminal.Enabled(),
+	})
+}
+
+type createTerminalSessionRequest struct {
+	Name string `json:"name"`
+}
+
+func (s *Server) handleCreateTerminalSession(w http.ResponseWriter, r *http.Request) {
+	var req createTerminalSessionRequest
+	if err := decode(r, &req); err != nil {
+		s.fail(w, err)
+		return
+	}
+	sess, err := s.terminal.Create(r.Context(), req.Name, auth.Actor(r.Context()))
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, sess.Info())
+}
+
+func (s *Server) handleRenameTerminalSession(w http.ResponseWriter, r *http.Request) {
+	var req createTerminalSessionRequest
+	if err := decode(r, &req); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if err := s.terminal.Rename(r.PathValue("id"), req.Name); err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleKillTerminalSession(w http.ResponseWriter, r *http.Request) {
+	if err := s.terminal.Kill(r.Context(), r.PathValue("id"), auth.Actor(r.Context())); err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleTerminalAttach is the WebSocket upgrade. The session must already
+// exist: creating one here would mean a dropped connection silently spawns a
+// second shell every time the browser retries.
+func (s *Server) handleTerminalAttach(w http.ResponseWriter, r *http.Request) {
+	s.terminal.Attach(w, r, r.URL.Query().Get("session"), auth.Actor(r.Context()))
 }
 
 // ---------------------------------------------------------------- /proc

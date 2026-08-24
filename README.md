@@ -43,7 +43,7 @@ Go 后端 + React 前端，前端用 `go:embed` 打进二进制。部署产物�
 | 模块 | 说明 |
 | --- | --- |
 | **登录** | 本地账号 + bcrypt(cost 12)，会话 cookie 为 HttpOnly + SameSite=Strict，写请求另需 CSRF token；登录失败按 `IP + 用户名` 限流 |
-| **终端** | xterm.js ↔ WebSocket ↔ PTY。可整体关闭；空闲超时自动断开；开关会话都记审计 |
+| **终端** | tmux 式常驻会话：PTY 活在服务端，关标签页/刷新/断网都不中断里面的命令，重连自动回放画面。多标签、可共享、可整体关闭 |
 | **Nginx** | 表单化编辑常用指令 + 原文编辑兜底。写入前备份到数据库、写入后 `nginx -t`，**不通过自动回滚**；50 个历史版本可一键恢复 |
 | **服务部署** | 上传二进制 → 生成 systemd unit → 部署到空闲槽位 → 健康检查 → 按权重放量。含 SHA256、部署日志、journald 日志查看 |
 | **定时任务** | 面板自己调度（不是 crontab）：完整输出记录、超时连同**整个进程组**终止、一键手动触发、执行历史 |
@@ -165,7 +165,35 @@ log.Fatal(http.ListenAndServe(":"+port, nil))
 
 ---
 
+## 终端会话
+
+会话是**服务端的对象**，不是连接的附属品。PTY 和读取它的协程属于会话，浏览器只是attach/detach：
+
+- 关掉标签页、刷新、笔记本合盖、网断了 —— 里面的命令照常跑。
+- 重新打开，服务端把最近 256KB 的原始输出回放给你，画面恢复到断开前的样子。
+- 同一个会话可以在多个浏览器里同时打开，画面共享。终端尺寸取**最小**的那个窗口（和 tmux 一样：按最大的画，小窗口那边就会是乱码）。
+- 每个会话一个标签页，双击标签重命名。
+
+回收规则：一个会话在**无人连接且无输出**超过 `detached_timeout`（默认 24 小时）后被关闭。持久化必须有上界，否则一个被遗忘的标签页就等于永久泄漏一个 root shell。
+
+**面板重启会关掉所有会话。** 这是刻意的：会话是用 `Setsid` 起的，不主动清理的话它们会变成谁也 attach 不上的孤儿进程，外加一个悬空的 PTY —— 那是泄漏，不是持久化。
+
+如果你需要 shell 连面板重启都活下来，把 shell 换成 tmux：
+
+```json
+"terminal": {
+  "shell": "tmux",
+  "args": ["new-session", "-A", "-s", "panel-{{session}}"]
+}
+```
+
+`{{session}}` 会被替换成面板的会话 id，保证每个标签页对应一个独立的 tmux 会话；少了它，所有标签页会抢同一个 tmux 会话。
+
+---
+
 ## Agent
+
+一个对话窗口，没有历史会话列表 —— 这是运维控制台，不是聊天产品。当前对话会跨刷新保留（id 存在 localStorage），「清空对话」连服务端记录一起删。
 
 设置 → Agent 里选 provider：
 
@@ -203,6 +231,7 @@ API Key 只存在服务端的 SQLite 里，接口永远不会把它返回给浏�
 | `PANEL_NGINX_BIN` / `PANEL_NGINX_CONF` / `PANEL_NGINX_DIRS` | nginx 可执行文件 / 主配置 / 受管目录（逗号分隔） |
 | `PANEL_SYSTEMD_DIR` / `PANEL_DEPLOY_ROOT` | unit 目录 / 版本存放目录 |
 | `PANEL_TERMINAL_ENABLED` / `PANEL_TERMINAL_SHELL` | 终端开关与 shell |
+| `PANEL_TERMINAL_MAX_SESSIONS` | 并发终端会话上限 |
 | `PANEL_COOKIE_SECURE` | 仅在 HTTPS 下才能为 true |
 
 `panel -print-config` 打印最终生效的配置，用来确认覆盖是否按预期生效。

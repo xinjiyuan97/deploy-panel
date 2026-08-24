@@ -25,7 +25,8 @@
 
   "terminal": {
     "enabled": true,
-    "idle_timeout": "30m"
+    "detached_timeout": "24h",
+    "max_sessions": 10
   },
 
   "session": {

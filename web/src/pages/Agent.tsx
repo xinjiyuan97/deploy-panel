@@ -1,22 +1,45 @@
-import { createSSETransport, useChat, type ChatMessage, type Conversation } from '@agent-chat/core'
+import { createSSETransport, useChat, type ChatMessage } from '@agent-chat/core'
 import {
   ChatContainer,
   ChatMessageList,
   ChatThemeProvider,
   ChatViewport,
-  ConversationSidebar,
   Message,
   PromptInput,
 } from '@agent-chat/ui'
 import { defaultA2UIRegistry } from '@agent-chat/ui/a2ui-registry'
-import { AlertTriangle, Bot, PanelLeftClose, PanelLeftOpen, Plus, ShieldCheck } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AlertTriangle, Bot, Eraser, ShieldCheck } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 
-import { Badge, Button, cn } from '@/components/ui'
+import { Badge, Button } from '@/components/ui'
 import { api, getCsrfToken, type AgentSettings } from '@/lib/api'
-import { useIsDark } from '@/lib/useIsDark'
 import { useToast } from '@/lib/toast'
+import { useIsDark } from '@/lib/useIsDark'
+
+// One conversation, remembered across reloads.
+//
+// There is no history list on purpose: this is an ops console, not a chat
+// product — you ask about the machine in front of you and act on the answer.
+// Keeping the id in localStorage still means a refresh mid-deploy does not
+// throw away what the agent just told you.
+const CONVERSATION_KEY = 'panel-agent-conversation'
+
+function loadConversationId(): string {
+  try {
+    const saved = localStorage.getItem(CONVERSATION_KEY)
+    if (saved) return saved
+  } catch {
+    // private browsing: fall through to a fresh id
+  }
+  const id = newConversationId()
+  try {
+    localStorage.setItem(CONVERSATION_KEY, id)
+  } catch {
+    // ignore
+  }
+  return id
+}
 
 /** Time-prefixed id, matching the format the backend generates. */
 function newConversationId(): string {
@@ -27,13 +50,12 @@ export default function AgentPage() {
   const toast = useToast()
   useIsDark() // re-render on theme change so the chat picks up the dark class
 
-  const [conversationId, setConversationId] = useState(() => newConversationId())
-  const [conversations, setConversations] = useState<Conversation[]>([])
+  const [conversationId, setConversationId] = useState(loadConversationId)
   const [settings, setSettings] = useState<AgentSettings | null>(null)
-  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [restoring, setRestoring] = useState(true)
 
-  // The transport reads these through refs so switching conversations does not
-  // recreate it — a new transport mid-stream would drop the response.
+  // The transport reads the id through a ref so clearing the conversation does
+  // not recreate it — a new transport mid-stream would drop the response.
   const conversationRef = useRef(conversationId)
   conversationRef.current = conversationId
 
@@ -53,63 +75,52 @@ export default function AgentPage() {
     onError: (error) => toast.error('对话出错', error.message),
   })
 
-  const loadConversations = useCallback(async () => {
-    try {
-      const result = await api.agent.conversations()
-      setConversations(
-        result.conversations.map((c) => ({
-          id: c.id,
-          title: c.title || '新对话',
-          // The sidebar wants epoch millis; the API speaks RFC3339.
-          createdAt: new Date(c.createdAt).getTime(),
-          updatedAt: new Date(c.updatedAt).getTime(),
-        })),
-      )
-    } catch {
-      // A failed history load must not take the chat down with it.
+  // Restore whatever was in this conversation. A 404 just means it is new.
+  useEffect(() => {
+    let cancelled = false
+    api.agent
+      .conversation(conversationId)
+      .then((result) => {
+        if (!cancelled) chat.setMessages(result.messages as ChatMessage[])
+      })
+      .catch(() => {
+        /* new conversation, nothing to restore */
+      })
+      .finally(() => {
+        if (!cancelled) setRestoring(false)
+      })
+    return () => {
+      cancelled = true
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversationId])
+
+  useEffect(() => {
+    void api.agent.settings().then(setSettings).catch(() => setSettings(null))
   }, [])
 
-  useEffect(() => {
-    void loadConversations()
-    void api.agent.settings().then(setSettings).catch(() => setSettings(null))
-  }, [loadConversations])
+  async function clearConversation() {
+    if (chat.messages.length > 0 && !window.confirm('清空当前对话？记录会从服务端一并删除。')) return
 
-  // Refresh the list when a turn finishes, so a new conversation appears with
-  // the title the server derived from the first message.
-  const wasLoading = useRef(false)
-  useEffect(() => {
-    if (wasLoading.current && !chat.isLoading) void loadConversations()
-    wasLoading.current = chat.isLoading
-  }, [chat.isLoading, loadConversations])
-
-  async function openConversation(id: string) {
-    if (id === conversationId) return
     chat.stop()
-    setConversationId(id)
+    const previous = conversationId
+    const next = newConversationId()
     try {
-      const result = await api.agent.conversation(id)
-      chat.setMessages(result.messages as ChatMessage[])
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '读取对话失败')
-      chat.setMessages([])
+      localStorage.setItem(CONVERSATION_KEY, next)
+    } catch {
+      // ignore
     }
-  }
-
-  function newConversation() {
-    chat.stop()
     chat.clear()
-    setConversationId(newConversationId())
-  }
-
-  async function deleteConversation(id: string) {
-    await api.agent.deleteConversation(id)
-    await loadConversations()
-    if (id === conversationId) newConversation()
+    setConversationId(next)
+    // Fire and forget: the UI has already moved on, and a failed delete only
+    // leaves an orphaned row nobody can navigate to.
+    void api.agent.deleteConversation(previous).catch(() => {})
   }
 
   const readOnly = settings ? !settings.allow_write : true
-  const usingMock = settings?.provider === 'mock' || (settings ? !settings.has_api_key && settings.provider !== 'openai' : false)
+  const usingMock =
+    settings?.provider === 'mock' ||
+    (settings ? !settings.has_api_key && settings.provider !== 'openai' : false)
 
   return (
     <ChatThemeProvider
@@ -140,94 +151,75 @@ export default function AgentPage() {
         })
       }}
     >
-      <div className="flex h-full min-h-0">
-        {sidebarOpen && (
-          // Rendered directly rather than inside a sized wrapper: the sidebar
-          // owns its own width, border and collapse behaviour, and a wrapper
-          // that also sets those just double-draws the border.
-          <ConversationSidebar
-            className="hidden md:flex"
-            conversations={conversations}
-            activeId={conversationId}
-            onSelect={(id) => void openConversation(id)}
-            onNewChat={newConversation}
-            onDelete={(id) => void deleteConversation(id)}
-          />
-        )}
+      <div className="flex h-full min-h-0 flex-col">
+        <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-cc-border bg-cc-surface px-3 py-2">
+          <Bot size={15} className="text-cc-accent" />
+          <span className="text-sm font-medium text-cc-fg">运维助手</span>
 
-        <div className="flex min-w-0 flex-1 flex-col">
-          <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-cc-border bg-cc-surface px-3 py-2">
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setSidebarOpen((v) => !v)}
-              className="hidden md:inline-flex"
-              aria-label={sidebarOpen ? '收起会话列表' : '展开会话列表'}
-            >
-              {sidebarOpen ? <PanelLeftClose size={15} /> : <PanelLeftOpen size={15} />}
-            </Button>
-
-            <Bot size={15} className="text-cc-accent" />
-            <span className="text-sm font-medium text-cc-fg">运维助手</span>
-
-            {settings && (
-              <>
-                <Badge tone={usingMock ? 'warning' : 'neutral'}>
-                  {usingMock ? '未接入模型' : `${settings.provider} · ${settings.model}`}
-                </Badge>
-                <Badge tone={readOnly ? 'neutral' : 'warning'}>
-                  <ShieldCheck size={11} />
-                  {readOnly ? '只读' : settings.allow_shell ? '可执行变更 + 命令' : '可执行变更'}
-                </Badge>
-              </>
-            )}
-
-            <div className="ml-auto flex items-center gap-2">
-              <Link to="/settings" className="text-xs text-cc-accent hover:underline">
-                Agent 设置
-              </Link>
-              <Button size="sm" icon={<Plus size={14} />} onClick={newConversation}>
-                新对话
-              </Button>
-            </div>
-          </header>
-
-          {usingMock && (
-            <div className="flex items-start gap-2 border-b border-cc-warning/30 bg-cc-warning-subtle px-4 py-2 text-xs leading-relaxed text-cc-warning">
-              <AlertTriangle size={14} className="mt-px shrink-0" />
-              <span>
-                还没有接入真实模型，当前回复来自内置的 mock provider。到{' '}
-                <Link to="/settings" className="underline">
-                  设置 → Agent
-                </Link>{' '}
-                里选择 provider 并填入 API Key。
-              </span>
-            </div>
+          {settings && (
+            <>
+              <Badge tone={usingMock ? 'warning' : 'neutral'}>
+                {usingMock ? '未接入模型' : `${settings.provider} · ${settings.model}`}
+              </Badge>
+              <Badge tone={readOnly ? 'neutral' : 'warning'}>
+                <ShieldCheck size={11} />
+                {readOnly ? '只读' : settings.allow_shell ? '可执行变更 + 命令' : '可执行变更'}
+              </Badge>
+            </>
           )}
 
-          <ChatContainer className={cn('min-h-0 flex-1')}>
-            <ChatViewport>
-              <ChatMessageList busy={chat.isLoading}>
-                {chat.messages.length === 0 && !chat.isLoading && <Welcome readOnly={readOnly} />}
-                {chat.messages.map((message) => (
-                  <Message
-                    key={message.id}
-                    message={message}
-                    quoteAuthor="运维助手"
-                    onRegenerate={() => void chat.regenerate()}
-                  />
-                ))}
-              </ChatMessageList>
-            </ChatViewport>
+          <div className="ml-auto flex items-center gap-2">
+            <Link to="/settings" className="text-xs text-cc-accent hover:underline">
+              Agent 设置
+            </Link>
+            <Button
+              size="sm"
+              icon={<Eraser size={14} />}
+              onClick={clearConversation}
+              disabled={chat.messages.length === 0}
+            >
+              清空对话
+            </Button>
+          </div>
+        </header>
 
-            <PromptInput
-              placeholder="问点什么，比如「my-api 现在灰度多少？」"
-              streaming={chat.isLoading}
-              onStop={chat.stop}
-              onSubmit={(text) => void chat.send(text)}
-            />
-          </ChatContainer>
-        </div>
+        {usingMock && (
+          <div className="flex shrink-0 items-start gap-2 border-b border-cc-warning/30 bg-cc-warning-subtle px-4 py-2 text-xs leading-relaxed text-cc-warning">
+            <AlertTriangle size={14} className="mt-px shrink-0" />
+            <span>
+              还没有接入真实模型，当前回复来自内置的 mock provider。到{' '}
+              <Link to="/settings" className="underline">
+                设置 → Agent
+              </Link>{' '}
+              里选择 provider 并填入 API Key。
+            </span>
+          </div>
+        )}
+
+        <ChatContainer className="min-h-0 flex-1">
+          <ChatViewport>
+            <ChatMessageList busy={chat.isLoading}>
+              {chat.messages.length === 0 && !chat.isLoading && !restoring && (
+                <Welcome readOnly={readOnly} />
+              )}
+              {chat.messages.map((message) => (
+                <Message
+                  key={message.id}
+                  message={message}
+                  quoteAuthor="运维助手"
+                  onRegenerate={() => void chat.regenerate()}
+                />
+              ))}
+            </ChatMessageList>
+          </ChatViewport>
+
+          <PromptInput
+            placeholder="问点什么，比如「my-api 现在灰度多少？」"
+            streaming={chat.isLoading}
+            onStop={chat.stop}
+            onSubmit={(text) => void chat.send(text)}
+          />
+        </ChatContainer>
       </div>
     </ChatThemeProvider>
   )

@@ -1,10 +1,12 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/xinjiyuan97/deployment/internal/agent"
 	"github.com/xinjiyuan97/deployment/internal/auth"
+	"github.com/xinjiyuan97/deployment/internal/store"
 )
 
 func (s *Server) handleAgentSettings(w http.ResponseWriter, r *http.Request) {
@@ -59,22 +61,28 @@ func (s *Server) handleAgentChat(w http.ResponseWriter, r *http.Request) {
 	s.agent.Run(r.Context(), emitter, req, auth.Actor(r.Context()))
 }
 
-func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request) {
-	conversations, err := s.store.ListConversations(r.Context(), queryInt(r, "limit", 100))
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"conversations": conversations})
-}
-
+// handleGetConversation restores a conversation.
+//
+// A conversation that does not exist yet is answered with an empty list rather
+// than a 404: the chat page holds one long-lived id and asks for it on every
+// load, so "nothing here yet" is the normal first answer, not an error worth
+// logging in the operator's console.
 func (s *Server) handleGetConversation(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+
 	conv, err := s.store.ConversationByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"conversation": nil,
+			"messages":     []any{},
+		})
+		return
+	}
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
+
 	messages, err := s.agent.UIMessages(r.Context(), id)
 	if err != nil {
 		s.fail(w, err)

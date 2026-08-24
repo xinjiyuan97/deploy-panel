@@ -75,10 +75,16 @@ type TerminalConfig struct {
 	// Enabled turns the whole web-terminal feature off. It is the single most
 	// dangerous surface in the panel, so it gets its own switch.
 	Enabled bool `json:"enabled"`
-	// IdleTimeout kills a session with no input for this long.
-	IdleTimeout Duration `json:"idle_timeout"`
-	// ScrollbackBytes caps how much output is buffered per session.
+	// DetachedTimeout kills a session that nobody has been attached to — and
+	// that has produced no output — for this long. Sessions persist across
+	// disconnects on purpose, so without a bound a forgotten tab would leak a
+	// root shell forever. Zero disables reaping entirely.
+	DetachedTimeout Duration `json:"detached_timeout"`
+	// ScrollbackBytes is how much raw output each session retains for replay
+	// when a browser reattaches.
 	ScrollbackBytes int `json:"scrollback_bytes"`
+	// MaxSessions caps concurrent terminal sessions. Zero means unlimited.
+	MaxSessions int `json:"max_sessions"`
 }
 
 type SessionConfig struct {
@@ -145,10 +151,13 @@ func Default() Config {
 			PortRangeEnd:   19999,
 		},
 		Terminal: TerminalConfig{
-			Shell:           defaultShell(),
-			Enabled:         true,
-			IdleTimeout:     Duration(30 * time.Minute),
+			Shell:   defaultShell(),
+			Enabled: true,
+			// A day is long enough that a session survives an overnight gap,
+			// short enough that a shell forgotten on a Friday is gone by Monday.
+			DetachedTimeout: Duration(24 * time.Hour),
 			ScrollbackBytes: 256 << 10,
+			MaxSessions:     10,
 		},
 		Session: SessionConfig{
 			TTL:          Duration(12 * time.Hour),
@@ -254,6 +263,11 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("PANEL_TERMINAL_SHELL"); v != "" {
 		cfg.Terminal.Shell = v
+	}
+	if v := os.Getenv("PANEL_TERMINAL_MAX_SESSIONS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.Terminal.MaxSessions = n
+		}
 	}
 }
 

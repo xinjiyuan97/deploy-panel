@@ -351,6 +351,24 @@ export type Conversation = {
   updatedAt: string
 }
 
+/**
+ * A terminal session. It lives on the server independently of any WebSocket:
+ * `clients: 0` means detached but still running, not dead.
+ */
+export type TerminalSession = {
+  id: string
+  name: string
+  owner: string
+  created_at: string
+  clients: number
+  cols: number
+  rows: number
+  last_activity: string
+  exited: boolean
+  exit_message?: string
+  pid: number
+}
+
 // ---------------------------------------------------------------- endpoints
 
 export const api = {
@@ -478,13 +496,21 @@ export const api = {
     settings: () => get<AgentSettings>('/api/agent/settings'),
     saveSettings: (payload: Partial<AgentSettings>) =>
       put<AgentSettings>('/api/agent/settings', payload),
-    conversations: () => get<{ conversations: Conversation[] }>('/api/agent/conversations'),
     conversation: (id: string) =>
       get<{ conversation: Conversation; messages: unknown[] }>(
         `/api/agent/conversations/${encodeURIComponent(id)}`,
       ),
     deleteConversation: (id: string) =>
       del<{ ok: boolean }>(`/api/agent/conversations/${encodeURIComponent(id)}`),
+  },
+
+  terminal: {
+    sessions: () =>
+      get<{ sessions: TerminalSession[]; enabled: boolean }>('/api/terminal/sessions'),
+    create: (name: string) => post<TerminalSession>('/api/terminal/sessions', { name }),
+    rename: (id: string, name: string) =>
+      patch<{ ok: boolean }>(`/api/terminal/sessions/${encodeURIComponent(id)}`, { name }),
+    kill: (id: string) => del<{ ok: boolean }>(`/api/terminal/sessions/${encodeURIComponent(id)}`),
   },
 }
 

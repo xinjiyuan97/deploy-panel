@@ -111,16 +111,22 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("GET /api/agent/settings", s.handleAgentSettings)
 	api.HandleFunc("PUT /api/agent/settings", s.handleSaveAgentSettings)
 	api.HandleFunc("POST /api/agent/chat", s.handleAgentChat)
-	api.HandleFunc("GET /api/agent/conversations", s.handleListConversations)
 	api.HandleFunc("GET /api/agent/conversations/{id}", s.handleGetConversation)
 	api.HandleFunc("DELETE /api/agent/conversations/{id}", s.handleDeleteConversation)
+
+	// Terminal sessions outlive the connections attached to them, so their
+	// lifecycle is plain REST; only the attach is a WebSocket.
+	api.HandleFunc("GET /api/terminal/sessions", s.handleListTerminalSessions)
+	api.HandleFunc("POST /api/terminal/sessions", s.handleCreateTerminalSession)
+	api.HandleFunc("PATCH /api/terminal/sessions/{id}", s.handleRenameTerminalSession)
+	api.HandleFunc("DELETE /api/terminal/sessions/{id}", s.handleKillTerminalSession)
 
 	mux.Handle("/api/", s.auth.Require(api))
 
 	// The terminal upgrade takes its CSRF token from the query string, because
 	// the browser WebSocket API cannot set request headers.
 	ws := http.NewServeMux()
-	ws.HandleFunc("GET /api/terminal/ws", s.handleTerminal)
+	ws.HandleFunc("GET /api/terminal/ws", s.handleTerminalAttach)
 	mux.Handle("/api/terminal/ws", s.auth.RequireWS(ws))
 
 	mux.Handle("/", s.assets)
