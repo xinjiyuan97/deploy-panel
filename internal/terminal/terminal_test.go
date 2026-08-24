@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/xinjiyuan97/deployment/internal/config"
 	"github.com/xinjiyuan97/deployment/internal/store"
 )
@@ -410,6 +412,47 @@ func TestCreateRejectedWhenDisabled(t *testing.T) {
 	svc := newTestService(t, func(c *config.TerminalConfig) { c.Enabled = false })
 	if _, err := svc.Create(context.Background(), "", "tester"); err == nil {
 		t.Error("禁用终端时不应允许创建会话")
+	}
+}
+
+func TestAttachDisconnectDoesNotPanic(t *testing.T) {
+	svc := newTestService(t, nil)
+	sess, err := svc.Create(context.Background(), "", "tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	returned := make(chan struct{})
+	panicValue := make(chan any, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			panicValue <- recover()
+			close(returned)
+		}()
+		svc.Attach(w, r, sess.ID, "tester")
+	}))
+	t.Cleanup(server.Close)
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, "WebSocket 客户端应完成 attach", func() bool {
+		return sess.Info().Clients == 1
+	})
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("断开 WebSocket 后 Attach 未返回")
+	}
+	if got := <-panicValue; got != nil {
+		t.Fatalf("断开 WebSocket 不应 panic: %v", got)
 	}
 }
 

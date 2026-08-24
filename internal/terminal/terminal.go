@@ -340,7 +340,12 @@ func (s *Service) Attach(w http.ResponseWriter, r *http.Request, sessionID, acto
 	}
 	defer conn.Close()
 
-	client := &conn2{conn: conn}
+	client := &conn2{conn: conn, closed: make(chan struct{})}
+	// Always release the session-exit relay when this attachment ends. Attach
+	// can return for several reasons besides a WebSocket read error (for
+	// example, a failed PTY write), so signalling from one deferred cleanup
+	// keeps every path safe and avoids leaking the relay goroutine.
+	defer close(client.closed)
 	att := &attachment{send: func(data []byte) error {
 		return client.write(websocket.BinaryMessage, data)
 	}}
@@ -384,7 +389,6 @@ func (s *Service) Attach(w http.ResponseWriter, r *http.Request, sessionID, acto
 	for {
 		msgType, data, err := conn.ReadMessage()
 		if err != nil {
-			close(client.closed)
 			return
 		}
 
