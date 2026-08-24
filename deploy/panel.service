@@ -9,6 +9,8 @@ Description=轻量级服务器控制面板
 Documentation=https://github.com/xinjiyuan97/deployment
 After=network-online.target nginx.service
 Wants=network-online.target
+StartLimitBurst=5
+StartLimitIntervalSec=60
 
 [Service]
 Type=simple
@@ -17,8 +19,6 @@ ExecReload=/bin/kill -HUP $MAINPID
 
 Restart=always
 RestartSec=3
-StartLimitBurst=5
-StartLimitIntervalSec=60
 
 # 面板生成的业务 unit 是独立的服务，不属于本单元的 cgroup；
 # 因此面板重启、崩溃、升级都不会影响已部署的业务进程。
