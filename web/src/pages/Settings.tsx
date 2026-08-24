@@ -1,4 +1,4 @@
-import { Copy, KeyRound, Mail, Save, ShieldAlert, ShieldCheck } from 'lucide-react'
+import { Copy, KeyRound, Mail, Save, ShieldAlert, ShieldCheck, UploadCloud } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
 
@@ -21,9 +21,10 @@ import {
   type FeatureSettings,
   type OAuthProviderSettings,
   type OAuthSettings,
+  type PanelUpdateResult,
   type SMTPSettings,
 } from '@/lib/api'
-import { formatRelative } from '@/lib/format'
+import { formatBytes, formatRelative, shortHash } from '@/lib/format'
 import { useSession } from '@/lib/session'
 import { useToast } from '@/lib/toast'
 import { useResource } from '@/lib/useResource'
@@ -38,6 +39,7 @@ export default function SettingsPage() {
     oauth: { title: 'OAuth 接入', description: '配置飞书、钉钉和标准 OAuth2 Provider', content: <OAuthSettingsCard /> },
     smtp: { title: 'SMTP 邮件', description: '配置通知邮件服务器并发送测试邮件', content: <SMTPSettingsCard /> },
     security: { title: '账号与 2FA', description: '修改密码并管理验证器动态验证码', content: <><TwoFactorCard /><PasswordCard /></> },
+    update: { title: '面板更新', description: '上传新版 Deploy Panel 并自动完成替换、重启和失败回滚', content: <PanelUpdateCard /> },
     audit: { title: '审计日志', description: '查看面板内的敏感操作和执行结果', content: <AuditCard /> },
   }[section] ?? { title: '设置', description: 'Panel 设置', content: <FeatureSettingsCard /> }
 
@@ -45,6 +47,183 @@ export default function SettingsPage() {
     <Page title={page.title} description={page.description}>
       <div className="space-y-4">{page.content}</div>
     </Page>
+  )
+}
+
+function PanelUpdateCard() {
+  const toast = useToast()
+  const { user } = useSession()
+  const loaded = useResource(() => api.system.panelUpdate(), [], { pollMs: 5000 })
+  const [file, setFile] = useState<File | null>(null)
+  const [confirmed, setConfirmed] = useState(false)
+  const [progress, setProgress] = useState(0)
+  const [busy, setBusy] = useState(false)
+  const [status, setStatus] = useState('')
+
+  async function submit() {
+    if (!file || !confirmed) return
+    setBusy(true)
+    setProgress(0)
+    setStatus('正在上传并校验新版 Panel…')
+    try {
+      const result = await api.system.uploadPanelUpdate(file, setProgress)
+      setStatus(`已通过校验，正在从 ${loaded.data?.current_version || '当前版本'} 更新到 ${result.candidate.version}…`)
+      toast.success('新版已通过校验，Panel 即将重启')
+      if (!(await waitForPanelVersion(result.candidate.version))) {
+        const finalStatus = await api.system.panelUpdate().catch(() => null)
+        await loaded.reload()
+        toast.error(
+          finalStatus?.last?.state === 'rolled_back'
+            ? '新版本未能正常启动，Panel 已自动恢复上一版本'
+            : finalStatus?.last?.message || '等待新版 Panel 启动超时，请查看更新状态与服务日志',
+        )
+        setBusy(false)
+        setStatus('')
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '面板更新失败')
+      setBusy(false)
+      setStatus('')
+    }
+  }
+
+  async function waitForPanelVersion(expected: string) {
+    const deadline = Date.now() + 120_000
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => window.setTimeout(resolve, 1500))
+      try {
+        const health = await api.health()
+        if (health.ok && health.version === expected) {
+          window.location.reload()
+          return true
+        }
+        const update = await api.system.panelUpdate()
+        if (
+          update.last?.to_version === expected &&
+          (update.last.state === 'failed' || update.last.state === 'rolled_back')
+        ) {
+          return false
+        }
+      } catch {
+        // A short connection failure is expected while systemd restarts Panel.
+      }
+    }
+    return false
+  }
+
+  if (loaded.initial || !loaded.data) return <Loading />
+  const data = loaded.data
+  const canUpdate = data.available && user?.role === 'admin'
+
+  return (
+    <Card
+      title="更新 Deploy Panel"
+      description="上传当前服务器平台对应的 Panel 单文件可执行程序"
+      actions={<Badge tone={canUpdate ? 'success' : 'warning'}>{canUpdate ? '可自动更新' : '当前不可用'}</Badge>}
+    >
+      {loaded.error && <ErrorNote>{loaded.error}</ErrorNote>}
+      {!data.available && <ErrorNote>{data.reason}</ErrorNote>}
+      {data.available && user?.role !== 'admin' && <ErrorNote>只有管理员可以更新 Panel</ErrorNote>}
+
+      <dl className="mb-4 grid grid-cols-[6rem_1fr] gap-x-3 gap-y-2 rounded-cc-sm bg-cc-subtle p-3 text-xs">
+        <dt className="text-cc-faint">当前版本</dt>
+        <dd className="font-mono text-cc-fg">{data.current_version}</dd>
+        <dt className="text-cc-faint">运行平台</dt>
+        <dd className="font-mono text-cc-fg">{data.platform}/{data.arch}</dd>
+        <dt className="text-cc-faint">程序路径</dt>
+        <dd className="break-all font-mono text-cc-fg">{data.binary_path || '—'}</dd>
+        <dt className="text-cc-faint">systemd 服务</dt>
+        <dd className="font-mono text-cc-fg">{data.service_name}</dd>
+      </dl>
+
+      {data.last && <PanelUpdateState result={data.last} />}
+
+      <div className="mt-4 space-y-4 border-t border-cc-border pt-4">
+        <Field
+          label="新版 Panel 可执行文件"
+          hint="后端会校验操作系统、CPU 架构以及 `panel -version` 输出；不接受 ZIP 或业务应用安装包"
+        >
+          <input
+            type="file"
+            disabled={!canUpdate || busy}
+            onChange={(event) => {
+              setFile(event.target.files?.[0] ?? null)
+              setConfirmed(false)
+              setProgress(0)
+            }}
+            className="w-full cursor-pointer rounded-cc-sm border border-dashed border-cc-border bg-cc-subtle px-3 py-6 text-xs text-cc-muted file:mr-3 file:rounded-cc-xs file:border-0 file:bg-cc-accent file:px-3 file:py-1.5 file:text-xs file:text-cc-accent-fg disabled:cursor-not-allowed disabled:opacity-50"
+          />
+          {file && <p className="mt-1.5 text-xs text-cc-muted">{file.name} · {formatBytes(file.size)}</p>}
+        </Field>
+
+        <Toggle
+          checked={confirmed}
+          onChange={setConfirmed}
+          disabled={!canUpdate || busy || !file}
+          label="我确认这是当前服务器平台对应的 Deploy Panel 新版本"
+          hint="更新会短暂中断面板连接，但不会停止面板托管的业务服务。启动失败会自动恢复上一版本。"
+        />
+
+        {busy && (
+          <div>
+            <div className="h-1.5 overflow-hidden rounded-full bg-cc-sunken">
+              <div className="h-full bg-cc-accent transition-all" style={{ width: `${progress}%` }} />
+            </div>
+            <p className="mt-1 text-xs text-cc-muted">
+              {progress < 100 ? `已上传 ${progress}%` : status}
+            </p>
+          </div>
+        )}
+
+        <div className="flex justify-end">
+          <Button
+            variant="danger"
+            icon={<UploadCloud size={14} />}
+            loading={busy}
+            disabled={!canUpdate || !file || !confirmed}
+            onClick={submit}
+          >
+            上传并更新 Panel
+          </Button>
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+function PanelUpdateState({ result }: { result: PanelUpdateResult }) {
+  const tone =
+    result.state === 'success'
+      ? 'success'
+      : result.state === 'failed'
+        ? 'danger'
+        : result.state === 'rolled_back'
+          ? 'warning'
+          : 'accent'
+  const label = {
+    scheduled: '等待更新',
+    installing: '正在安装',
+    restarting: '正在重启',
+    success: '更新成功',
+    rolling_back: '正在回滚',
+    rolled_back: '已自动回滚',
+    failed: '更新失败',
+  }[result.state]
+  return (
+    <div className="rounded-cc-sm border border-cc-border p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge tone={tone}>{label}</Badge>
+        <span className="font-mono text-xs text-cc-fg">
+          {result.from_version} → {result.to_version}
+        </span>
+      </div>
+      <p className="mt-2 text-xs text-cc-muted">{result.message}</p>
+      <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-cc-faint">
+        <span>{formatRelative(result.updated_at)}</span>
+        {result.size ? <span>{formatBytes(result.size)}</span> : null}
+        {result.sha256 ? <span className="font-mono">sha256 {shortHash(result.sha256, 16)}</span> : null}
+      </div>
+    </div>
   )
 }
 

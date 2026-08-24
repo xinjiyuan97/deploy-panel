@@ -21,25 +21,28 @@ import (
 	"github.com/xinjiyuan97/deployment/internal/installer"
 	"github.com/xinjiyuan97/deployment/internal/nginxcfg"
 	"github.com/xinjiyuan97/deployment/internal/scheduler"
+	"github.com/xinjiyuan97/deployment/internal/selfupdate"
 	"github.com/xinjiyuan97/deployment/internal/store"
 	"github.com/xinjiyuan97/deployment/internal/systemsettings"
 	"github.com/xinjiyuan97/deployment/internal/terminal"
 )
 
 type Server struct {
-	cfg       config.Config
-	store     *store.Store
-	auth      *auth.Service
-	nginx     *nginxcfg.Manager
-	nginxMon  *nginxcfg.Monitor
-	deploy    *deploy.Service
-	installer *installer.Service
-	settings  *systemsettings.Service
-	scheduler *scheduler.Scheduler
-	terminal  *terminal.Service
-	agent     *agent.Runner
-	log       *slog.Logger
-	assets    http.Handler
+	cfg        config.Config
+	store      *store.Store
+	auth       *auth.Service
+	nginx      *nginxcfg.Manager
+	nginxMon   *nginxcfg.Monitor
+	deploy     *deploy.Service
+	installer  *installer.Service
+	settings   *systemsettings.Service
+	scheduler  *scheduler.Scheduler
+	terminal   *terminal.Service
+	agent      *agent.Runner
+	selfUpdate *selfupdate.Service
+	version    string
+	log        *slog.Logger
+	assets     http.Handler
 
 	oauthMu     sync.Mutex
 	oauthStates map[string]oauthState
@@ -57,6 +60,8 @@ type Options struct {
 	Scheduler    *scheduler.Scheduler
 	Terminal     *terminal.Service
 	Agent        *agent.Runner
+	SelfUpdate   *selfupdate.Service
+	Version      string
 	Logger       *slog.Logger
 	Assets       http.Handler
 }
@@ -66,7 +71,8 @@ func New(o Options) *Server {
 		cfg: o.Config, store: o.Store, auth: o.Auth, nginx: o.Nginx,
 		nginxMon: o.NginxMonitor, installer: o.Installer, settings: o.Settings,
 		deploy: o.Deploy, scheduler: o.Scheduler, terminal: o.Terminal,
-		agent: o.Agent, log: o.Logger, assets: o.Assets,
+		agent: o.Agent, selfUpdate: o.SelfUpdate, version: o.Version,
+		log: o.Logger, assets: o.Assets,
 		oauthStates: make(map[string]oauthState),
 	}
 }
@@ -75,6 +81,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	// Unauthenticated: everything needed to render the login screen.
+	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/bootstrap", s.handleBootstrap)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/2fa/verify", s.handleVerifyTwoFactorLogin)
@@ -97,6 +104,8 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("GET /api/system/installers", s.handleInstallers)
 	api.HandleFunc("POST /api/system/installers/{id}", s.handleStartInstall)
 	api.HandleFunc("GET /api/system/install-jobs/{id}", s.handleInstallJob)
+	api.HandleFunc("GET /api/system/update", s.handlePanelUpdateStatus)
+	api.HandleFunc("POST /api/system/update", s.handlePanelUpdate)
 
 	api.HandleFunc("GET /api/settings/features", s.handleFeatureSettings)
 	api.HandleFunc("PUT /api/settings/features", s.handleSaveFeatureSettings)

@@ -27,6 +27,7 @@ import (
 	"github.com/xinjiyuan97/deployment/internal/installer"
 	"github.com/xinjiyuan97/deployment/internal/nginxcfg"
 	"github.com/xinjiyuan97/deployment/internal/scheduler"
+	"github.com/xinjiyuan97/deployment/internal/selfupdate"
 	"github.com/xinjiyuan97/deployment/internal/store"
 	"github.com/xinjiyuan97/deployment/internal/systemsettings"
 	"github.com/xinjiyuan97/deployment/internal/terminal"
@@ -50,8 +51,12 @@ func run() error {
 		resetUser   = flag.String("reset-password", "", "重置指定用户的密码并退出")
 		printConfig = flag.Bool("print-config", false, "打印最终生效的配置后退出")
 		logLevel    = flag.String("log-level", envOr("PANEL_LOG_LEVEL", "info"), "日志级别: debug|info|warn|error")
+		applyUpdate = flag.String("apply-update", "", "内部参数：应用已暂存的 Panel 更新")
 	)
 	flag.Parse()
+	if *applyUpdate != "" {
+		return selfupdate.RunHelper(*applyUpdate)
+	}
 
 	if *showVersion {
 		fmt.Println("panel", version)
@@ -111,6 +116,14 @@ func run() error {
 	sched := scheduler.New(db, cfg.Terminal.Shell)
 	termSvc := terminal.New(cfg.Terminal, db)
 	agentRunner := agent.NewRunner(db, deploySvc, nginxMgr, sched, cfg.Terminal.Shell)
+	selfUpdater := selfupdate.New(selfupdate.Options{
+		CurrentVersion: version,
+		DataDir:        cfg.DataDir,
+		Listen:         cfg.Listen,
+		SystemctlBin:   cfg.Deploy.SystemctlBin,
+		MaxUploadBytes: cfg.Deploy.MaxUploadBytes,
+		Logger:         logger,
+	})
 
 	if err := sched.Start(ctx); err != nil {
 		// A single unparseable cron expression should not stop the panel from
@@ -137,6 +150,8 @@ func run() error {
 		Scheduler:    sched,
 		Terminal:     termSvc,
 		Agent:        agentRunner,
+		SelfUpdate:   selfUpdater,
+		Version:      version,
 		Logger:       logger,
 		Assets:       webui.Handler(web.Dist()),
 	})

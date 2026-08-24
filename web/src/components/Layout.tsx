@@ -63,6 +63,7 @@ const NAV: Array<NavItem | NavGroup> = [
       { to: '/settings/oauth', label: 'OAuth', icon: <span className="h-1.5 w-1.5 rounded-full bg-current" /> },
       { to: '/settings/smtp', label: 'SMTP', icon: <span className="h-1.5 w-1.5 rounded-full bg-current" /> },
       { to: '/settings/security', label: '账号与 2FA', icon: <span className="h-1.5 w-1.5 rounded-full bg-current" /> },
+      { to: '/settings/update', label: '面板更新', icon: <span className="h-1.5 w-1.5 rounded-full bg-current" /> },
       { to: '/settings/audit', label: '审计日志', icon: <span className="h-1.5 w-1.5 rounded-full bg-current" /> },
     ],
   },
@@ -113,7 +114,7 @@ export default function Layout({ children }: { children: ReactNode }) {
               >
                 {item.icon}<span className="flex-1 text-left">{item.label}</span><ChevronDown size={14} className={cn('transition-transform', open && 'rotate-180')} />
               </button>
-              {open && <div className="ml-5 mt-0.5 space-y-0.5 border-l border-cc-border pl-2">{children.map((child) => <SidebarLink key={child.to} item={child} locationPath={location.pathname} close={() => setMobileOpen(false)} nested />)}</div>}
+              {open && <div className="ml-5 mt-0.5 space-y-0.5 pl-2">{children.map((child) => <SidebarLink key={child.to} item={child} locationPath={location.pathname} close={() => setMobileOpen(false)} nested />)}</div>}
             </div>
           )
         })}
@@ -188,13 +189,13 @@ function SidebarLink({ item, locationPath, close, nested = false }: { item: NavI
       onClick={close}
       className={({ isActive }) => cn(
         'flex items-center gap-2.5 rounded-cc-sm px-2.5 py-2 text-sm transition-colors',
-        nested && 'py-1.5 text-xs',
+        nested && 'py-2 text-sm',
         isActive || (item.to !== '/' && locationPath.startsWith(item.to + '/'))
           ? 'bg-cc-accent-subtle font-medium text-cc-accent'
           : 'text-cc-muted hover:bg-cc-subtle hover:text-cc-fg',
       )}
     >
-      {item.icon}{item.label}
+      {!nested && item.icon}{item.label}
     </NavLink>
   )
 }

@@ -11,7 +11,8 @@
 
 | 模块 | 能力 |
 | --- | --- |
-| 应用部署 | 上传二进制、SHA-256 校验、blue/green 双槽、健康检查、按权重灰度、快速回滚 |
+| 应用部署 | 上传二进制或 ZIP、blue/green 双槽、健康检查、按权重灰度、完整发布流程与快速回滚 |
+| 面板更新 | 上传新版 Panel、平台与架构校验、自动替换和重启、启动失败自动回滚 |
 | Nginx | 可视化与源码编辑、写前备份、`nginx -t` 失败自动恢复、运行状态与 access/error/journal 日志监控 |
 | 快捷安装 | 通过 apt、dnf、yum 或 apk 安装 Nginx、Docker、MySQL、PostgreSQL、Redis |
 | Web 终端 | 服务端 PTY 会话、断线继续运行、重连回放、多客户端共享、会话自动回收 |
@@ -35,12 +36,14 @@ Panel 更适合个人服务器或小团队的少量 Linux 主机；它不是多�
                                       └─ 调整权重并 reload，无需重启应用
 ```
 
-一次发布通常是：
+上传新版本时可以选择“仅上传”“灰度发布”或“自动全量”。一次完整的灰度发布流程是：
 
 1. 上传新版本，部署到当前空闲槽位。
 2. 等待可选的 HTTP 健康检查通过。
 3. 从 1% 或指定权重开始观察日志与监控。
 4. 继续放量并提升为稳定版本，或者把权重降为 0 立即回滚。
+
+ZIP 安装包可以显式填写包内启动文件；留空时 Panel 会优先查找与应用同名的文件或唯一可执行文件。解压会拒绝绝对路径、目录穿越、符号链接、异常条目数量和超限的展开体积。
 
 业务程序只需监听 Panel 注入的端口环境变量（默认 `PORT`）。建议同时提供一个返回 2xx/3xx 的健康检查地址。
 
@@ -179,6 +182,17 @@ sudo panel -config /etc/panel/config.json -reset-password admin
 
 这项能力默认关闭。启用后，每次安装仍会先展示完整命令，并要求输入类似 `INSTALL nginx` 的确认文字。任务在后台运行，同一软件不会并发安装，结果、退出码和截断后的输出会保存在 SQLite 与审计日志中。快捷安装要求 Panel 以 root 身份运行。
 
+### 更新 Panel 自身
+
+「设置 → 面板更新」可以上传当前 Linux/CPU 架构对应的新版 Panel 单文件程序。后端会核对可执行格式，并实际运行 `panel -version` 完成身份和版本校验。校验通过后，独立更新助手会：
+
+1. 将当前程序备份到数据目录的 `updates/panel.previous`；
+2. 原子替换 Panel 可执行文件并重启 `panel.service`；
+3. 通过本机健康接口确认新版本已经启动；
+4. 启动失败时恢复备份并再次重启旧版本。
+
+自动更新要求使用仓库提供的 systemd unit，其中 `KillMode=process` 能让更新助手在主进程重启期间继续完成健康检查和回滚。面板更新只会重启 Panel 自身，不会停止它托管的业务服务。
+
 ### OAuth、SMTP 与 2FA
 
 运行时集成统一在「设置」的二级页面管理：
@@ -215,7 +229,7 @@ Panel 按“获得管理员会话即获得服务器管理能力”的模型设�
 - WebSocket 握手同时校验登录会话、CSRF token 和 Origin；
 - nginx 文件访问在解析 `..` 与符号链接后，仍必须落在配置的受管目录内；
 - 配置写入使用临时文件与原子替换，`nginx -t` 失败时自动恢复；
-- 上传文件有大小限制并记录 SHA-256；定时任务超时会终止整个进程组；
+- 上传文件有大小限制并记录 SHA-256；Panel 自更新还会校验操作系统、CPU 架构与版本输出，并保留可回滚备份；定时任务超时会终止整个进程组；
 - Agent 的变更工具默认关闭，任意命令还需要用户逐条确认；
 - 快捷安装、OAuth 登录和邮件通知总开关默认关闭，安装命令来自固定白名单；
 - OAuth 和 SMTP 密钥不会通过读取接口返回，空白密钥字段表示保留原值；
@@ -259,6 +273,7 @@ internal/installer/ 固定软件目录、后台安装任务与输出限制
 internal/nginxcfg/  nginx 解析、验证、备份和灰度配置
 internal/terminal/  PTY 与 WebSocket 会话
 internal/scheduler/ 定时任务调度
+internal/selfupdate/ Panel 自更新、健康确认与失败回滚
 internal/agent/     模型适配、工具与对话循环
 internal/store/     SQLite schema 与数据访问
 internal/systemsettings/ 功能开关、OAuth、SMTP 配置与邮件测试

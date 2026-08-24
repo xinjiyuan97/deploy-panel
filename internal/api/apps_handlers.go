@@ -190,9 +190,10 @@ func (s *Server) handleUploadRelease(w http.ResponseWriter, r *http.Request) {
 
 	reader := multipart.NewReader(r.Body, params["boundary"])
 	var (
-		version  string
-		notes    string
-		uploaded *store.Release
+		version    string
+		notes      string
+		entrypoint string
+		uploaded   *store.Release
 	)
 
 	for {
@@ -210,10 +211,12 @@ func (s *Server) handleUploadRelease(w http.ResponseWriter, r *http.Request) {
 			version = readSmall(part)
 		case "notes":
 			notes = readSmall(part)
+		case "entrypoint":
+			entrypoint = readSmall(part)
 		case "file":
-			// The file part must come last so version/notes are already known.
-			uploaded, err = s.deploy.SaveRelease(r.Context(), app, version, part.FileName(),
-				notes, auth.Actor(r.Context()), part)
+			// The file part must come last so its metadata is already known.
+			uploaded, err = s.deploy.SaveReleaseWithEntrypoint(r.Context(), app, version, part.FileName(),
+				entrypoint, notes, auth.Actor(r.Context()), part)
 			part.Close()
 			if err != nil {
 				s.audit(r, "release.upload", app.Name, err.Error(), false)

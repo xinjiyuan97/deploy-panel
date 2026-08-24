@@ -30,11 +30,12 @@ import {
   Loading,
   Modal,
   Output,
+  Select,
   Textarea,
   Toggle,
   cn,
 } from '@/components/ui'
-import { ApiError, api, type AppView, type Deployment, type SlotView } from '@/lib/api'
+import { ApiError, api, type AppView, type Deployment, type Release, type SlotView } from '@/lib/api'
 import { formatBytes, formatRelative, shortHash } from '@/lib/format'
 import { useToast } from '@/lib/toast'
 import { useResource } from '@/lib/useResource'
@@ -252,6 +253,7 @@ export default function AppDetailPage() {
       <UploadModal
         open={showUpload}
         appName={app.name}
+        manageNginx={app.manage_nginx}
         onClose={() => setShowUpload(false)}
         onDone={async () => {
           setShowUpload(false)
@@ -624,11 +626,13 @@ function DeploymentsCard({
 function UploadModal({
   open,
   appName,
+  manageNginx,
   onClose,
   onDone,
 }: {
   open: boolean
   appName: string
+  manageNginx: boolean
   onClose: () => void
   onDone: () => void | Promise<void>
 }) {
@@ -636,25 +640,86 @@ function UploadModal({
   const [file, setFile] = useState<File | null>(null)
   const [version, setVersion] = useState('')
   const [notes, setNotes] = useState('')
+  const [entrypoint, setEntrypoint] = useState('')
   const [progress, setProgress] = useState(0)
+  const [mode, setMode] = useState<'upload' | 'canary' | 'full'>('upload')
+  const [canaryWeight, setCanaryWeight] = useState(5)
+  const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (open && !manageNginx && mode === 'canary') setMode('upload')
+  }, [open, manageNginx, mode])
 
   async function submit() {
     if (!file) return
     setBusy(true)
     setProgress(0)
+    setStatus('正在上传新版本…')
     try {
-      await api.apps.upload(appName, file, version.trim(), notes.trim(), setProgress)
-      toast.success('上传完成')
-      setFile(null)
-      setVersion('')
-      setNotes('')
+      let release: Release
+      try {
+        release = await api.apps.upload(
+          appName,
+          file,
+          version.trim(),
+          notes.trim(),
+          setProgress,
+          entrypoint.trim(),
+        )
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '上传失败')
+        return
+      }
+
+      if (mode !== 'upload') {
+        try {
+          setStatus(
+            mode === 'canary'
+              ? `正在部署到灰度槽位，准备接入 ${canaryWeight}% 流量…`
+              : '正在部署到空闲槽位并等待健康检查…',
+          )
+          await api.apps.deploy(appName, {
+            release_id: release.id,
+            canary_weight: mode === 'canary' ? canaryWeight : 0,
+          })
+          if (mode === 'full') {
+            setStatus('健康检查已通过，正在切换为稳定版本…')
+            await api.apps.promote(appName)
+          }
+        } catch (err) {
+          resetForm()
+          await onDone()
+          toast.error(
+            `版本已上传，但发布流程停止：${err instanceof Error ? err.message : '部署失败'}。请查看部署记录后继续处理。`,
+          )
+          return
+        }
+      }
+
+      const message =
+        mode === 'canary'
+          ? `${release.version} 已进入灰度，当前流量 ${canaryWeight}%`
+          : mode === 'full'
+            ? `${release.version} 已发布并切换为稳定版本`
+            : '上传完成'
+      toast.success(message)
+      resetForm()
       await onDone()
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '上传失败')
     } finally {
       setBusy(false)
+      setStatus('')
     }
+  }
+
+  function resetForm() {
+    setFile(null)
+    setVersion('')
+    setNotes('')
+    setEntrypoint('')
+    setProgress(0)
+    setMode('upload')
+    setCanaryWeight(5)
   }
 
   return (
@@ -662,25 +727,26 @@ function UploadModal({
       open={open}
       onClose={onClose}
       title="上传新版本"
-      description="上传后不会自动部署，可以在版本列表里选择何时部署到灰度槽位"
+      description="把上传、灰度接入和全量切换串成一次发布流程"
       footer={
         <>
           <Button onClick={onClose} disabled={busy}>
             取消
           </Button>
           <Button variant="primary" loading={busy} onClick={submit} disabled={!file}>
-            上传
+            {mode === 'canary' ? '上传并灰度发布' : mode === 'full' ? '上传并全量发布' : '上传'}
           </Button>
         </>
       }
     >
       <div className="space-y-4">
-        <Field label="可执行文件 *">
+        <Field label="可执行文件或 ZIP 安装包 *">
           <input
             type="file"
             onChange={(e) => {
               const picked = e.target.files?.[0] ?? null
               setFile(picked)
+              if (!picked?.name.toLowerCase().endsWith('.zip')) setEntrypoint('')
               // Pre-fill a timestamp version so the common case is one click.
               if (picked && !version) {
                 const now = new Date()
@@ -699,6 +765,20 @@ function UploadModal({
           )}
         </Field>
 
+        {file?.name.toLowerCase().endsWith('.zip') && (
+          <Field
+            label="包内入口文件"
+            hint="可留空自动识别；无法识别时请填写，例如 bin/server"
+          >
+            <Input
+              value={entrypoint}
+              onChange={(e) => setEntrypoint(e.target.value)}
+              placeholder="bin/server"
+              className="font-mono"
+            />
+          </Field>
+        )}
+
         <Field label="版本号" hint="留空则用当前时间戳。字母、数字、点、下划线、连字符">
           <Input
             value={version}
@@ -716,6 +796,70 @@ function UploadModal({
           />
         </Field>
 
+        <Field label="发布方式" hint="上传成功后按选择继续执行；任何一步失败都会停止后续切流">
+          <div className="grid gap-2 sm:grid-cols-3">
+            {([
+              ['upload', '仅上传', '保存到版本列表，稍后手动发布'],
+              ['canary', '灰度发布', '部署并接入一部分线上流量'],
+              ['full', '自动全量', '健康检查通过后切换稳定版本'],
+            ] as const).map(([value, label, hint]) => {
+              const disabled = value === 'canary' && !manageNginx
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  disabled={disabled || busy}
+                  onClick={() => setMode(value)}
+                  className={cn(
+                    'rounded-cc-sm border p-3 text-left transition-colors',
+                    mode === value
+                      ? 'border-cc-accent bg-cc-accent-subtle'
+                      : 'border-cc-border bg-cc-panel hover:border-cc-border-strong',
+                    disabled && 'cursor-not-allowed opacity-45',
+                  )}
+                >
+                  <span className="block text-xs font-medium text-cc-fg">{label}</span>
+                  <span className="mt-1 block text-[11px] leading-relaxed text-cc-muted">
+                    {disabled ? '需要开启 nginx 托管' : hint}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </Field>
+
+        {mode === 'canary' && (
+          <Field label="初始灰度流量" hint="发布完成后可继续在应用详情逐步调整并最终提升">
+            <Select
+              value={canaryWeight}
+              onChange={(event) => setCanaryWeight(Number(event.target.value))}
+            >
+              {[1, 5, 10, 25, 50].map((weight) => (
+                <option key={weight} value={weight}>
+                  {weight}%
+                </option>
+              ))}
+            </Select>
+          </Field>
+        )}
+
+        {mode !== 'upload' && (
+          <ol className="grid grid-cols-3 gap-2 rounded-cc-sm border border-cc-border bg-cc-subtle p-3">
+            {[
+              ['1', '上传版本'],
+              ['2', '部署并探活'],
+              ['3', mode === 'canary' ? `接入 ${canaryWeight}% 流量` : '切换稳定版本'],
+            ].map(([number, label]) => (
+              <li key={number} className="flex min-w-0 items-center gap-2">
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-cc-accent text-[10px] font-medium text-cc-accent-fg">
+                  {number}
+                </span>
+                <span className="truncate text-[11px] text-cc-muted">{label}</span>
+              </li>
+            ))}
+          </ol>
+        )}
+
         {busy && (
           <div>
             <div className="h-1.5 overflow-hidden rounded-full bg-cc-sunken">
@@ -724,7 +868,9 @@ function UploadModal({
                 style={{ width: `${progress}%` }}
               />
             </div>
-            <p className="mt-1 text-xs text-cc-muted">已上传 {progress}%</p>
+            <p className="mt-1 text-xs text-cc-muted">
+              {status === '正在上传新版本…' ? `已上传 ${progress}%` : status}
+            </p>
           </div>
         )}
       </div>

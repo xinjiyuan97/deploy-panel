@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,28 @@ func request(body string) *http.Request {
 	req := httptest.NewRequest(http.MethodPost, "/api/thing", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	return req
+}
+
+func TestHealthReportsExactPanelVersionWithoutCaching(t *testing.T) {
+	server := &Server{version: "v1.2.3"}
+	recorder := httptest.NewRecorder()
+	server.handleHealth(recorder, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("health status = %d", recorder.Code)
+	}
+	if recorder.Header().Get("Cache-Control") != "no-store" {
+		t.Error("更新健康检查不得被缓存")
+	}
+	var body struct {
+		OK      bool   `json:"ok"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if !body.OK || body.Version != "v1.2.3" {
+		t.Fatalf("health response = %+v", body)
+	}
 }
 
 type strictPayload struct {

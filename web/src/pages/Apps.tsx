@@ -1,16 +1,28 @@
-import { ArrowRight, Package, Plus } from 'lucide-react'
+import { ArrowRight, FileArchive, Package, Plus } from 'lucide-react'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 
 import { Page } from '@/components/Layout'
 import { SlotBadge, WeightBar } from '@/components/SlotBits'
-import { Badge, Button, Card, EmptyState, ErrorNote, Field, Input, Loading, Modal, Textarea, Toggle } from '@/components/ui'
-import { api, type AppView } from '@/lib/api'
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  ErrorNote,
+  Field,
+  Input,
+  Loading,
+  Modal,
+  Textarea,
+  Toggle,
+} from '@/components/ui'
+import { api, type AppView, type Release } from '@/lib/api'
+import { formatBytes } from '@/lib/format'
 import { useToast } from '@/lib/toast'
 import { useResource } from '@/lib/useResource'
 
 export default function AppsPage() {
-  const toast = useToast()
   const apps = useResource(() => api.apps.list(), [], { pollMs: 10000 })
   const [showCreate, setShowCreate] = useState(false)
 
@@ -58,7 +70,6 @@ export default function AppsPage() {
         onCreated={async () => {
           setShowCreate(false)
           await apps.reload()
-          toast.success('应用已创建')
         }}
       />
     </Page>
@@ -118,6 +129,12 @@ function CreateAppModal({
 }) {
   const toast = useToast()
   const [busy, setBusy] = useState(false)
+  const [file, setFile] = useState<File | null>(null)
+  const [version, setVersion] = useState('')
+  const [entrypoint, setEntrypoint] = useState('')
+  const [progress, setProgress] = useState(0)
+  const [autoStart, setAutoStart] = useState(false)
+  const [status, setStatus] = useState('')
   const [form, setForm] = useState({
     name: '',
     description: '',
@@ -137,13 +154,71 @@ function CreateAppModal({
 
   async function submit() {
     setBusy(true)
+    setProgress(0)
+    setStatus('正在创建应用…')
     try {
-      await api.apps.create(form)
+      try {
+        await api.apps.create(form)
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '创建失败')
+        return
+      }
+
+      if (file) {
+        let release: Release
+        try {
+          setStatus('正在上传首个版本…')
+          release = await api.apps.upload(
+            form.name.trim().toLowerCase(),
+            file,
+            version.trim(),
+            '创建应用时上传',
+            setProgress,
+            entrypoint.trim(),
+          )
+        } catch (err) {
+          await onCreated()
+          toast.error(
+            `应用已创建，但安装包上传失败：${err instanceof Error ? err.message : '上传失败'}`,
+          )
+          return
+        }
+
+        if (autoStart) {
+          try {
+            setStatus('正在启动首个版本并等待健康检查…')
+            await api.apps.deploy(form.name.trim().toLowerCase(), {
+              release_id: release.id,
+              canary_weight: 0,
+            })
+            setStatus('正在设置为稳定版本…')
+            await api.apps.promote(form.name.trim().toLowerCase())
+          } catch (err) {
+            await onCreated()
+            toast.error(
+              `应用和版本已创建，但自动启动失败：${err instanceof Error ? err.message : '部署失败'}。请在应用详情查看部署记录。`,
+            )
+            return
+          }
+        }
+      }
+
       await onCreated()
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '创建失败')
+      toast.success(
+        file
+          ? autoStart
+            ? '应用已创建，首个版本已启动'
+            : '应用和安装包已创建'
+          : '应用已创建',
+      )
+      setFile(null)
+      setVersion('')
+      setEntrypoint('')
+      setProgress(0)
+      setAutoStart(false)
     } finally {
       setBusy(false)
+      setStatus('')
     }
   }
 
@@ -156,9 +231,11 @@ function CreateAppModal({
       width="max-w-2xl"
       footer={
         <>
-          <Button onClick={onClose}>取消</Button>
+          <Button onClick={onClose} disabled={busy}>
+            取消
+          </Button>
           <Button variant="primary" loading={busy} onClick={submit} disabled={!form.name.trim()}>
-            创建
+            {file ? (autoStart ? '创建并启动' : '创建并上传') : '创建'}
           </Button>
         </>
       }
@@ -184,6 +261,84 @@ function CreateAppModal({
             placeholder="订单服务"
           />
         </Field>
+
+        <div className="sm:col-span-2 rounded-cc-sm border border-cc-border bg-cc-subtle p-3">
+          <div className="mb-3 flex items-start gap-2">
+            <FileArchive size={16} className="mt-0.5 shrink-0 text-cc-accent" />
+            <div>
+              <p className="text-xs font-medium text-cc-fg">ZIP 安装包（可选）</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-cc-muted">
+                创建完成后直接上传为首个版本；可只保存版本，也可以自动启动。
+              </p>
+            </div>
+          </div>
+          <input
+            type="file"
+            accept=".zip,application/zip,application/x-zip-compressed"
+            disabled={busy}
+            onChange={(event) => {
+              const picked = event.target.files?.[0] ?? null
+              setFile(picked)
+              if (picked && !version) setVersion(timestampVersion())
+              if (!picked) {
+                setProgress(0)
+                setAutoStart(false)
+              }
+            }}
+            className="w-full cursor-pointer rounded-cc-sm border border-dashed border-cc-border bg-cc-panel px-3 py-4 text-xs text-cc-muted file:mr-3 file:rounded-cc-xs file:border-0 file:bg-cc-accent file:px-3 file:py-1.5 file:text-xs file:text-cc-accent-fg disabled:cursor-not-allowed disabled:opacity-60"
+          />
+          {file && (
+            <p className="mt-1.5 text-xs text-cc-muted">
+              {file.name} · {formatBytes(file.size)}
+            </p>
+          )}
+
+          {file && (
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              <Field label="首个版本号" hint="留空则使用当前时间戳">
+                <Input
+                  value={version}
+                  onChange={(event) => setVersion(event.target.value)}
+                  placeholder="v1.0.0"
+                  className="font-mono"
+                />
+              </Field>
+              <Field label="包内入口文件" hint="可留空自动识别；无法识别时会提示">
+                <Input
+                  value={entrypoint}
+                  onChange={(event) => setEntrypoint(event.target.value)}
+                  placeholder="bin/server"
+                  className="font-mono"
+                />
+              </Field>
+            </div>
+          )}
+
+          {file && (
+            <div className="mt-3 border-t border-cc-border pt-3">
+              <Toggle
+                checked={autoStart}
+                onChange={setAutoStart}
+                label="上传后自动启动首个版本"
+                hint="部署到空闲槽位，健康检查通过后设置为稳定版本"
+              />
+            </div>
+          )}
+
+          {busy && file && (
+            <div className="mt-3">
+              <div className="h-1.5 overflow-hidden rounded-full bg-cc-sunken">
+                <div
+                  className="h-full bg-cc-accent transition-all"
+                  style={{ width: `${progress}%` }}
+                />
+              </div>
+              <p className="mt-1 text-xs text-cc-muted">
+                {status === '正在上传首个版本…' ? `已上传 ${progress}%` : status}
+              </p>
+            </div>
+          )}
+        </div>
 
         <Field label="域名" hint="填了就由面板生成完整的 server 块；留空则只生成 upstream">
           <Input
@@ -277,4 +432,10 @@ function CreateAppModal({
       </div>
     </Modal>
   )
+}
+
+function timestampVersion() {
+  const now = new Date()
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
 }

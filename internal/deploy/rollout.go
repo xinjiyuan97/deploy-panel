@@ -271,6 +271,8 @@ func (s *Service) Promote(ctx context.Context, app *store.App, actor string) err
 	}
 
 	log := &logBuf{}
+	previousSlot := app.ActiveSlot
+	previousWeight := app.CanaryWeight
 	app.ActiveSlot = target
 	if err := s.store.UpdateApp(ctx, app); err != nil {
 		return err
@@ -279,6 +281,14 @@ func (s *Service) Promote(ctx context.Context, app *store.App, actor string) err
 	// nothing until the next deploy explicitly gives it traffic.
 	if app.ManageNginx {
 		if err := s.applyWeight(ctx, app, 0, actor, log); err != nil {
+			// ApplyAppConfig restores the previous nginx file on failure. Keep the
+			// database aligned with that still-live routing state as well, otherwise
+			// a failed final step in an automatic release would be shown as stable.
+			app.ActiveSlot = previousSlot
+			app.CanaryWeight = previousWeight
+			if restoreErr := s.store.UpdateApp(ctx, app); restoreErr != nil {
+				return fmt.Errorf("切换流量失败: %v；恢复应用状态也失败: %w", err, restoreErr)
+			}
 			return err
 		}
 	} else {

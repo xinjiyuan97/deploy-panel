@@ -1,6 +1,9 @@
 package api
 
 import (
+	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"runtime"
@@ -10,6 +13,7 @@ import (
 	"time"
 
 	"github.com/xinjiyuan97/deployment/internal/auth"
+	"github.com/xinjiyuan97/deployment/internal/selfupdate"
 	"github.com/xinjiyuan97/deployment/internal/store"
 )
 
@@ -43,6 +47,11 @@ type diskOrMem struct {
 }
 
 var processStart = time.Now()
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": s.version})
+}
 
 func (s *Server) handleSystemOverview(w http.ResponseWriter, r *http.Request) {
 	host, _ := os.Hostname()
@@ -123,6 +132,70 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+func (s *Server) handlePanelUpdateStatus(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.selfUpdate == nil {
+		writeJSON(w, http.StatusOK, selfupdate.Status{
+			CurrentVersion: s.version,
+			Platform:       runtime.GOOS,
+			Arch:           runtime.GOARCH,
+			Reason:         "面板自动更新服务未初始化",
+			ServiceName:    "panel",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.selfUpdate.Status())
+}
+
+func (s *Server) handlePanelUpdate(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFrom(r.Context())
+	if user == nil || user.Role != "admin" {
+		writeErr(w, http.StatusForbidden, "只有管理员可以更新 Panel")
+		return
+	}
+	if s.selfUpdate == nil {
+		writeErr(w, http.StatusServiceUnavailable, "面板自动更新服务未初始化")
+		return
+	}
+
+	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || !strings.HasPrefix(mediaType, "multipart/") || params["boundary"] == "" {
+		writeErr(w, http.StatusBadRequest, "请使用 multipart/form-data 上传 Panel 可执行文件")
+		return
+	}
+	reader := multipart.NewReader(r.Body, params["boundary"])
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		if part.FormName() != "file" {
+			part.Close()
+			continue
+		}
+		candidate, err := s.selfUpdate.StageAndApply(r.Context(), part.FileName(), part)
+		part.Close()
+		if err != nil {
+			s.audit(r, "panel.update", part.FileName(), err.Error(), false)
+			s.fail(w, err)
+			return
+		}
+		s.audit(r, "panel.update", candidate.Version,
+			"更新已校验并排队，sha256="+candidate.SHA256[:16], true)
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"scheduled": true,
+			"candidate": candidate,
+			"message":   "更新已上传并通过校验，Panel 即将重启",
+		})
+		return
+	}
+	writeErr(w, http.StatusBadRequest, "缺少 file 字段")
 }
 
 // ---------------------------------------------------------------- terminal

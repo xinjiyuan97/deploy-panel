@@ -1,7 +1,10 @@
 package deploy
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +14,35 @@ import (
 	"github.com/xinjiyuan97/deployment/internal/nginxcfg"
 	"github.com/xinjiyuan97/deployment/internal/store"
 )
+
+type testZIPFile struct {
+	name    string
+	content string
+	mode    os.FileMode
+}
+
+func makeTestZIP(t *testing.T, files ...testZIPFile) []byte {
+	t.Helper()
+	var buffer bytes.Buffer
+	writer := zip.NewWriter(&buffer)
+	for _, file := range files {
+		header := &zip.FileHeader{Name: file.name, Method: zip.Deflate}
+		if file.mode != 0 {
+			header.SetMode(file.mode)
+		}
+		part, err := writer.CreateHeader(header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write([]byte(file.content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buffer.Bytes()
+}
 
 func newTestService(t *testing.T) (*Service, *store.Store, string) {
 	t.Helper()
@@ -143,6 +175,146 @@ func TestSaveReleaseRejectsEmptyUpload(t *testing.T) {
 	if _, err := svc.SaveRelease(context.Background(), app, "v1", "server", "", "tester",
 		strings.NewReader("")); err == nil {
 		t.Error("空文件应被拒绝")
+	}
+}
+
+func TestSaveReleaseExtractsZIPAndUsesRequestedEntrypoint(t *testing.T) {
+	svc, _, _ := newTestService(t)
+	ctx := context.Background()
+	app := mustCreateApp(t, svc, "demo")
+	archive := makeTestZIP(t,
+		testZIPFile{name: "bin/server", content: "#!/bin/sh\necho ok\n", mode: 0o644},
+		testZIPFile{name: "config/app.yml", content: "port: 8080\n", mode: 0o644},
+	)
+
+	release, err := svc.SaveReleaseWithEntrypoint(ctx, app, "v1", "bundle.zip", "bin/server", "ZIP 版本", "tester", bytes.NewReader(archive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if release.Filename != "bundle.zip" {
+		t.Errorf("应保留安装包文件名，实际 %q", release.Filename)
+	}
+	if !strings.HasSuffix(release.Path, filepath.Join("package", "bin", "server")) {
+		t.Errorf("版本路径应指向解压后的入口文件，实际 %q", release.Path)
+	}
+	content, err := os.ReadFile(release.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "#!/bin/sh\necho ok\n" {
+		t.Errorf("入口内容不正确: %q", content)
+	}
+	info, err := os.Stat(release.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		t.Errorf("ZIP 入口文件应被设置为可执行: %v", info.Mode().Perm())
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(filepath.Dir(release.Path)), "config", "app.yml")); err != nil {
+		t.Errorf("ZIP 内的配套文件也应被解压: %v", err)
+	}
+}
+
+func TestSaveReleaseInfersZIPEntrypointFromAppName(t *testing.T) {
+	svc, _, _ := newTestService(t)
+	app := mustCreateApp(t, svc, "demo")
+	archive := makeTestZIP(t,
+		testZIPFile{name: "demo", content: "binary", mode: 0o644},
+		testZIPFile{name: "config.yml", content: "mode: prod", mode: 0o644},
+	)
+
+	release, err := svc.SaveRelease(context.Background(), app, "v1", "release.ZIP", "", "tester", bytes.NewReader(archive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(release.Path) != "demo" {
+		t.Errorf("应优先选择与应用同名的根文件，实际 %s", release.Path)
+	}
+}
+
+func TestSaveReleaseRejectsUnsafeZIPPaths(t *testing.T) {
+	tests := []struct {
+		name string
+		path string
+	}{
+		{name: "parent traversal", path: "../../escape"},
+		{name: "absolute path", path: "/tmp/escape"},
+		{name: "windows traversal", path: `..\..\escape`},
+		{name: "windows absolute path", path: `C:\escape.exe`},
+	}
+
+	for index, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			svc, _, _ := newTestService(t)
+			app := mustCreateApp(t, svc, "demo")
+			archive := makeTestZIP(t, testZIPFile{name: test.path, content: "bad", mode: 0o755})
+			version := fmt.Sprintf("v%d", index)
+			if _, err := svc.SaveRelease(context.Background(), app, version, "bundle.zip", "", "tester", bytes.NewReader(archive)); err == nil {
+				t.Fatalf("危险路径 %q 应被拒绝", test.path)
+			}
+			if _, err := os.Stat(filepath.Join(svc.releasesDir(app.Name), version)); !os.IsNotExist(err) {
+				t.Error("失败的 ZIP 上传应清理版本目录")
+			}
+		})
+	}
+}
+
+func TestSaveReleaseRejectsZIPSymlinkAndAmbiguousEntrypoint(t *testing.T) {
+	t.Run("symlink", func(t *testing.T) {
+		svc, _, _ := newTestService(t)
+		app := mustCreateApp(t, svc, "demo")
+		archive := makeTestZIP(t, testZIPFile{name: "server", content: "/etc/passwd", mode: os.ModeSymlink | 0o777})
+		if _, err := svc.SaveRelease(context.Background(), app, "v1", "bundle.zip", "", "tester", bytes.NewReader(archive)); err == nil {
+			t.Fatal("ZIP 中的符号链接应被拒绝")
+		}
+	})
+
+	t.Run("ambiguous", func(t *testing.T) {
+		svc, _, _ := newTestService(t)
+		app := mustCreateApp(t, svc, "demo")
+		archive := makeTestZIP(t,
+			testZIPFile{name: "server-a", content: "a", mode: 0o755},
+			testZIPFile{name: "server-b", content: "b", mode: 0o755},
+		)
+		_, err := svc.SaveRelease(context.Background(), app, "v1", "bundle.zip", "", "tester", bytes.NewReader(archive))
+		if err == nil || !strings.Contains(err.Error(), "入口") {
+			t.Fatalf("多个可执行文件且未指定入口时应给出明确错误，实际 %v", err)
+		}
+	})
+}
+
+func TestSaveReleaseRejectsZIPBombByUncompressedSize(t *testing.T) {
+	svc, _, _ := newTestService(t)
+	svc.cfg.MaxUploadBytes = 1024
+	app := mustCreateApp(t, svc, "demo")
+	archive := makeTestZIP(t, testZIPFile{name: "demo", content: strings.Repeat("x", 5000), mode: 0o755})
+	if int64(len(archive)) >= svc.cfg.MaxUploadBytes {
+		t.Fatalf("测试 ZIP 应小于上传限制，实际 %d", len(archive))
+	}
+	if _, err := svc.SaveRelease(context.Background(), app, "v1", "bundle.zip", "", "tester", bytes.NewReader(archive)); err == nil {
+		t.Fatal("解压尺寸超过限制的 ZIP 应被拒绝")
+	}
+}
+
+func TestDeleteReleaseRemovesEntireZIPVersionDirectory(t *testing.T) {
+	svc, _, _ := newTestService(t)
+	ctx := context.Background()
+	app := mustCreateApp(t, svc, "demo")
+	archive := makeTestZIP(t,
+		testZIPFile{name: "bin/server", content: "server", mode: 0o755},
+		testZIPFile{name: "config/app.yml", content: "mode: prod", mode: 0o644},
+	)
+	release, err := svc.SaveReleaseWithEntrypoint(ctx, app, "v1", "bundle.zip", "bin/server", "", "tester", bytes.NewReader(archive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	versionDir := filepath.Join(svc.releasesDir(app.Name), release.Version)
+	if err := svc.DeleteRelease(ctx, app, release, "tester"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(versionDir); !os.IsNotExist(err) {
+		t.Errorf("删除 ZIP 版本后不应残留解压文件: %v", err)
 	}
 }
 
@@ -304,6 +476,36 @@ func TestPromoteRefusesEmptySlot(t *testing.T) {
 
 	if err := svc.Promote(context.Background(), app, "tester"); err == nil {
 		t.Error("空槽位不应被提升为稳定槽位")
+	}
+}
+
+func TestPromoteRestoresAppStateWhenNginxSwitchFails(t *testing.T) {
+	svc, db, dir := newTestService(t)
+	ctx := context.Background()
+	app := mustCreateApp(t, svc, "demo")
+	release, _ := svc.SaveRelease(ctx, app, "v1", "server", "", "tester", strings.NewReader("x"))
+	if _, err := svc.Deploy(ctx, app, release, DeployOptions{CanaryWeight: 25, SkipHealthCheck: true}, "tester"); err != nil {
+		t.Fatal(err)
+	}
+
+	confDir := filepath.Join(dir, "conf.d")
+	svc.nginx = nginxcfg.New(config.NginxConfig{
+		Bin:         "/usr/bin/false",
+		ManagedDirs: []string{confDir},
+		CanaryDir:   confDir,
+		TestCmd:     []string{"/usr/bin/false"},
+		ReloadCmd:   []string{"/usr/bin/true"},
+	}, db)
+	if err := svc.Promote(ctx, app, "tester"); err == nil {
+		t.Fatal("nginx 校验失败时提升应失败")
+	}
+
+	reloaded, err := db.AppByID(ctx, app.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ActiveSlot != store.SlotBlue || reloaded.CanaryWeight != 25 {
+		t.Errorf("提升失败后应恢复原槽位与权重，实际 slot=%s weight=%d", reloaded.ActiveSlot, reloaded.CanaryWeight)
 	}
 }
 

@@ -159,6 +159,34 @@ export type SystemOverview = {
   recent_audit: AuditEntry[]
 }
 
+export type PanelUpdateResult = {
+  state: 'scheduled' | 'installing' | 'restarting' | 'success' | 'rolling_back' | 'rolled_back' | 'failed'
+  message: string
+  from_version: string
+  to_version: string
+  sha256?: string
+  size?: number
+  backup_path?: string
+  updated_at: string
+}
+
+export type PanelUpdateStatus = {
+  available: boolean
+  reason?: string
+  current_version: string
+  platform: string
+  arch: string
+  binary_path: string
+  service_name: string
+  last?: PanelUpdateResult
+}
+
+export type PanelUpdateResponse = {
+  scheduled: boolean
+  candidate: { version: string; sha256: string; size: number }
+  message: string
+}
+
 export type NginxNode = {
   name: string
   params: string[]
@@ -474,6 +502,7 @@ export type TerminalSession = {
 // ---------------------------------------------------------------- endpoints
 
 export const api = {
+  health: () => get<{ ok: boolean; version: string }>('/api/health'),
   bootstrap: () => get<Bootstrap>('/api/bootstrap'),
 
   auth: {
@@ -513,6 +542,9 @@ export const api = {
     install: (id: string, confirm: string) =>
       post<InstallJob>(`/api/system/installers/${encodeURIComponent(id)}`, { confirm }),
     installJob: (id: number) => get<InstallJob>(`/api/system/install-jobs/${id}`),
+    panelUpdate: () => get<PanelUpdateStatus>('/api/system/update'),
+    uploadPanelUpdate: (file: File, onProgress?: (pct: number) => void) =>
+      uploadPanelUpdate(file, onProgress),
   },
 
   settings: {
@@ -577,8 +609,14 @@ export const api = {
         `/api/apps/${encodeURIComponent(name)}${purge ? '?purge=1' : ''}`,
       ),
 
-    upload: (name: string, file: File, version: string, notes: string, onProgress?: (pct: number) => void) =>
-      uploadRelease(name, file, version, notes, onProgress),
+    upload: (
+      name: string,
+      file: File,
+      version: string,
+      notes: string,
+      onProgress?: (pct: number) => void,
+      entrypoint = '',
+    ) => uploadRelease(name, file, version, notes, onProgress, entrypoint),
 
     deleteRelease: (name: string, id: number) =>
       del<{ ok: boolean }>(`/api/apps/${encodeURIComponent(name)}/releases/${id}`),
@@ -661,13 +699,15 @@ function uploadRelease(
   version: string,
   notes: string,
   onProgress?: (pct: number) => void,
+  entrypoint = '',
 ): Promise<Release> {
   return new Promise((resolve, reject) => {
     const form = new FormData()
     // Order matters: the server reads the parts as a stream and needs version
-    // and notes before it starts writing the file.
+    // and ZIP entrypoint before it starts writing the file.
     form.append('version', version)
     form.append('notes', notes)
+    form.append('entrypoint', entrypoint)
     form.append('file', file, file.name)
 
     const xhr = new XMLHttpRequest()
@@ -701,6 +741,46 @@ function uploadRelease(
     xhr.onerror = () => reject(new ApiError('网络错误，上传中断', 0))
     xhr.onabort = () => reject(new ApiError('上传已取消', 0))
 
+    xhr.send(form)
+  })
+}
+
+function uploadPanelUpdate(
+  file: File,
+  onProgress?: (pct: number) => void,
+): Promise<PanelUpdateResponse> {
+  return new Promise((resolve, reject) => {
+    const form = new FormData()
+    form.append('file', file, file.name)
+
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', '/api/system/update')
+    xhr.setRequestHeader('X-CSRF-Token', csrfToken)
+    xhr.withCredentials = true
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && onProgress) {
+        onProgress(Math.round((event.loaded / event.total) * 100))
+      }
+    }
+    xhr.onload = () => {
+      let parsed: unknown = null
+      try {
+        parsed = JSON.parse(xhr.responseText)
+      } catch {
+        parsed = xhr.responseText
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(parsed as PanelUpdateResponse)
+      } else {
+        const message =
+          parsed && typeof parsed === 'object' && 'error' in parsed
+            ? String((parsed as { error: unknown }).error)
+            : `更新上传失败 (HTTP ${xhr.status})`
+        reject(new ApiError(message, xhr.status, parsed))
+      }
+    }
+    xhr.onerror = () => reject(new ApiError('网络错误，更新上传中断', 0))
+    xhr.onabort = () => reject(new ApiError('更新上传已取消', 0))
     xhr.send(form)
   })
 }
