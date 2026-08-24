@@ -145,7 +145,7 @@ func TestEnvIsolatesJobEnvironment(t *testing.T) {
 
 	job := mustJob(t, db, &store.CronJob{
 		Name: "env", Schedule: "0 3 * * *",
-		Command: `echo "custom=$MY_VAR leak=${PANEL_SHOULD_NOT_LEAK:-none} path=${PATH:0:4}"`,
+		Command: `printf 'custom=%s leak=%s path=%.4s\n' "$MY_VAR" "${PANEL_SHOULD_NOT_LEAK:-none}" "$PATH"`,
 		Env:     "MY_VAR=hello\n# a comment\nBROKEN_LINE\n",
 		Enabled: true,
 	})
