@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -47,13 +48,17 @@ type Service struct {
 	cfg   config.SessionConfig
 
 	limiter *rateLimiter
+
+	challengeMu sync.Mutex
+	challenges  map[string]loginChallenge
 }
 
 func New(s *store.Store, cfg config.SessionConfig) *Service {
 	return &Service{
-		store:   s,
-		cfg:     cfg,
-		limiter: newRateLimiter(8, 5*time.Minute),
+		store:      s,
+		cfg:        cfg,
+		limiter:    newRateLimiter(8, 5*time.Minute),
+		challenges: make(map[string]loginChallenge),
 	}
 }
 
@@ -112,9 +117,9 @@ func GeneratePassword() (string, error) {
 }
 
 // Login verifies credentials and mints a session.
-func (s *Service) Login(ctx context.Context, username, password, ip, userAgent string) (*store.User, *store.Session, error) {
+func (s *Service) AuthenticatePassword(ctx context.Context, username, password, ip string) (*store.User, error) {
 	if !s.limiter.allow(ip + "|" + strings.ToLower(username)) {
-		return nil, nil, errors.New("尝试次数过多，请稍后再试")
+		return nil, errors.New("尝试次数过多，请稍后再试")
 	}
 
 	user, err := s.store.UserByName(ctx, username)
@@ -122,26 +127,49 @@ func (s *Service) Login(ctx context.Context, username, password, ip, userAgent s
 		// Spend the same time as a real comparison so the response time does not
 		// reveal whether the username exists.
 		_ = bcrypt.CompareHashAndPassword([]byte("$2a$12$"+strings.Repeat("x", 53)), []byte(password))
-		return nil, nil, ErrInvalidCredentials
+		return nil, ErrInvalidCredentials
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if user.Disabled {
-		return nil, nil, ErrAccountDisabled
+		return nil, ErrAccountDisabled
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
-		return nil, nil, ErrInvalidCredentials
+		return nil, ErrInvalidCredentials
 	}
 
 	s.limiter.reset(ip + "|" + strings.ToLower(username))
+	return user, nil
+}
 
+func (s *Service) CreateLoginSession(ctx context.Context, user *store.User, ip, userAgent string) (*store.Session, error) {
 	sess, err := s.store.CreateSession(ctx, user.ID, time.Duration(s.cfg.TTL), ip, userAgent)
+	if err != nil {
+		return nil, err
+	}
+	_ = s.store.TouchLogin(ctx, user.ID)
+	return sess, nil
+}
+
+// Login is retained for callers and tests that do not need a 2FA challenge.
+func (s *Service) Login(ctx context.Context, username, password, ip, userAgent string) (*store.User, *store.Session, error) {
+	user, err := s.AuthenticatePassword(ctx, username, password, ip)
 	if err != nil {
 		return nil, nil, err
 	}
-	_ = s.store.TouchLogin(ctx, user.ID)
+	sess, err := s.CreateLoginSession(ctx, user, ip, userAgent)
+	if err != nil {
+		return nil, nil, err
+	}
 	return user, sess, nil
+}
+
+func VerifyUserPassword(user *store.User, password string) error {
+	if user == nil || bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)) != nil {
+		return ErrInvalidCredentials
+	}
+	return nil
 }
 
 func (s *Service) Logout(ctx context.Context, sessionID string) error {

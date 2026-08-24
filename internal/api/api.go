@@ -12,14 +12,17 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/xinjiyuan97/deployment/internal/agent"
 	"github.com/xinjiyuan97/deployment/internal/auth"
 	"github.com/xinjiyuan97/deployment/internal/config"
 	"github.com/xinjiyuan97/deployment/internal/deploy"
+	"github.com/xinjiyuan97/deployment/internal/installer"
 	"github.com/xinjiyuan97/deployment/internal/nginxcfg"
 	"github.com/xinjiyuan97/deployment/internal/scheduler"
 	"github.com/xinjiyuan97/deployment/internal/store"
+	"github.com/xinjiyuan97/deployment/internal/systemsettings"
 	"github.com/xinjiyuan97/deployment/internal/terminal"
 )
 
@@ -28,32 +31,43 @@ type Server struct {
 	store     *store.Store
 	auth      *auth.Service
 	nginx     *nginxcfg.Manager
+	nginxMon  *nginxcfg.Monitor
 	deploy    *deploy.Service
+	installer *installer.Service
+	settings  *systemsettings.Service
 	scheduler *scheduler.Scheduler
 	terminal  *terminal.Service
 	agent     *agent.Runner
 	log       *slog.Logger
 	assets    http.Handler
+
+	oauthMu     sync.Mutex
+	oauthStates map[string]oauthState
 }
 
 type Options struct {
-	Config    config.Config
-	Store     *store.Store
-	Auth      *auth.Service
-	Nginx     *nginxcfg.Manager
-	Deploy    *deploy.Service
-	Scheduler *scheduler.Scheduler
-	Terminal  *terminal.Service
-	Agent     *agent.Runner
-	Logger    *slog.Logger
-	Assets    http.Handler
+	Config       config.Config
+	Store        *store.Store
+	Auth         *auth.Service
+	Nginx        *nginxcfg.Manager
+	NginxMonitor *nginxcfg.Monitor
+	Deploy       *deploy.Service
+	Installer    *installer.Service
+	Settings     *systemsettings.Service
+	Scheduler    *scheduler.Scheduler
+	Terminal     *terminal.Service
+	Agent        *agent.Runner
+	Logger       *slog.Logger
+	Assets       http.Handler
 }
 
 func New(o Options) *Server {
 	return &Server{
 		cfg: o.Config, store: o.Store, auth: o.Auth, nginx: o.Nginx,
+		nginxMon: o.NginxMonitor, installer: o.Installer, settings: o.Settings,
 		deploy: o.Deploy, scheduler: o.Scheduler, terminal: o.Terminal,
 		agent: o.Agent, log: o.Logger, assets: o.Assets,
+		oauthStates: make(map[string]oauthState),
 	}
 }
 
@@ -63,15 +77,34 @@ func (s *Server) Handler() http.Handler {
 	// Unauthenticated: everything needed to render the login screen.
 	mux.HandleFunc("GET /api/bootstrap", s.handleBootstrap)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/auth/2fa/verify", s.handleVerifyTwoFactorLogin)
+	mux.HandleFunc("GET /api/auth/oauth/providers", s.handleOAuthProviders)
+	mux.HandleFunc("GET /api/auth/oauth/{provider}/start", s.handleOAuthStart)
+	mux.HandleFunc("GET /api/auth/oauth/{provider}/callback", s.handleOAuthCallback)
 	mux.HandleFunc("POST /api/auth/setup", s.handleSetup)
 
 	api := http.NewServeMux()
 	api.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	api.HandleFunc("GET /api/auth/me", s.handleMe)
 	api.HandleFunc("POST /api/auth/password", s.handleChangePassword)
+	api.HandleFunc("GET /api/auth/2fa", s.handleTwoFactorStatus)
+	api.HandleFunc("POST /api/auth/2fa/setup", s.handleTwoFactorSetup)
+	api.HandleFunc("POST /api/auth/2fa/enable", s.handleTwoFactorEnable)
+	api.HandleFunc("POST /api/auth/2fa/disable", s.handleTwoFactorDisable)
 
 	api.HandleFunc("GET /api/system/overview", s.handleSystemOverview)
 	api.HandleFunc("GET /api/system/audit", s.handleAudit)
+	api.HandleFunc("GET /api/system/installers", s.handleInstallers)
+	api.HandleFunc("POST /api/system/installers/{id}", s.handleStartInstall)
+	api.HandleFunc("GET /api/system/install-jobs/{id}", s.handleInstallJob)
+
+	api.HandleFunc("GET /api/settings/features", s.handleFeatureSettings)
+	api.HandleFunc("PUT /api/settings/features", s.handleSaveFeatureSettings)
+	api.HandleFunc("GET /api/settings/oauth", s.handleOAuthSettings)
+	api.HandleFunc("PUT /api/settings/oauth", s.handleSaveOAuthSettings)
+	api.HandleFunc("GET /api/settings/smtp", s.handleSMTPSettings)
+	api.HandleFunc("PUT /api/settings/smtp", s.handleSaveSMTPSettings)
+	api.HandleFunc("POST /api/settings/smtp/test", s.handleTestSMTP)
 
 	api.HandleFunc("GET /api/nginx/files", s.handleNginxFiles)
 	api.HandleFunc("GET /api/nginx/file", s.handleNginxReadFile)
@@ -81,6 +114,8 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("POST /api/nginx/render", s.handleNginxRender)
 	api.HandleFunc("POST /api/nginx/test", s.handleNginxTest)
 	api.HandleFunc("POST /api/nginx/reload", s.handleNginxReload)
+	api.HandleFunc("GET /api/nginx/status", s.handleNginxStatus)
+	api.HandleFunc("GET /api/nginx/logs", s.handleNginxLogs)
 	api.HandleFunc("GET /api/nginx/backups", s.handleNginxBackups)
 	api.HandleFunc("GET /api/nginx/backups/{id}", s.handleNginxBackup)
 	api.HandleFunc("POST /api/nginx/backups/{id}/restore", s.handleNginxRestore)
@@ -195,27 +230,37 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 	}
 }
 
+// Body size ceilings.
+//
+// The default covers a large nginx config pasted into the editor. The chat
+// endpoint needs far more headroom: attachments arrive as base64 data URLs, so
+// the composer's own limit of 4 files × 4 MiB lands at roughly 21 MiB on the
+// wire before any JSON overhead. A ceiling below that truncates the body and
+// surfaces as a JSON parse error, which says nothing about the real cause.
+const (
+	defaultMaxBodyBytes = 8 << 20
+	chatMaxBodyBytes    = 32 << 20
+)
+
 // decode parses a JSON body, rejecting unknown fields.
 //
 // Strictness is deliberate for the panel's own forms: a typo'd field name would
 // otherwise be silently dropped and the operator would see a save that "worked"
 // and changed nothing.
 func decode(r *http.Request, dst any) error {
-	return decodeWith(r, dst, true)
+	return decodeWith(r, dst, true, defaultMaxBodyBytes)
 }
 
 // decodeLenient is for payloads the panel does not fully own. @agent-chat/core
 // posts complete ChatMessage objects — id, createdAt, status, reactions,
 // metadata — of which the server models only role and parts. Rejecting the rest
 // would make every chat request a 400.
-func decodeLenient(r *http.Request, dst any) error {
-	return decodeWith(r, dst, false)
+func decodeLenient(r *http.Request, dst any, maxBytes int64) error {
+	return decodeWith(r, dst, false, maxBytes)
 }
 
-func decodeWith(r *http.Request, dst any, strict bool) error {
-	// 8 MiB covers a large nginx config pasted into the editor, or a long chat
-	// history; anything bigger is a mistake or an attack.
-	body := io.LimitReader(r.Body, 8<<20)
+func decodeWith(r *http.Request, dst any, strict bool, maxBytes int64) error {
+	body := io.LimitReader(r.Body, maxBytes)
 	dec := json.NewDecoder(body)
 	if strict {
 		dec.DisallowUnknownFields()

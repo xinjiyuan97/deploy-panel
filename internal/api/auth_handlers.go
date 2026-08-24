@@ -77,8 +77,10 @@ type loginRequest struct {
 }
 
 type loginResponse struct {
-	User      *store.User `json:"user"`
-	CSRFToken string      `json:"csrf_token"`
+	User           *store.User `json:"user,omitempty"`
+	CSRFToken      string      `json:"csrf_token,omitempty"`
+	Requires2FA    bool        `json:"requires_2fa,omitempty"`
+	ChallengeToken string      `json:"challenge_token,omitempty"`
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -88,8 +90,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, sess, err := s.auth.Login(r.Context(), req.Username, req.Password,
-		auth.ClientIP(r), r.UserAgent())
+	user, err := s.auth.AuthenticatePassword(r.Context(), req.Username, req.Password, auth.ClientIP(r))
 	if err != nil {
 		s.store.Audit(r.Context(), store.AuditEntry{
 			Actor: req.Username, Action: "auth.login", OK: false,
@@ -98,10 +99,72 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, err.Error())
 		return
 	}
+	if totp, err := s.store.UserTOTP(r.Context(), user.ID); err == nil && totp.Enabled {
+		challenge, err := s.auth.NewLoginChallenge(user.ID, auth.ClientIP(r), r.UserAgent())
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, loginResponse{Requires2FA: true, ChallengeToken: challenge})
+		return
+	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.fail(w, err)
+		return
+	}
+
+	sess, err := s.auth.CreateLoginSession(r.Context(), user, auth.ClientIP(r), r.UserAgent())
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
 
 	s.auth.SetSessionCookie(w, sess)
 	s.store.Audit(r.Context(), store.AuditEntry{
 		Actor: user.Username, Action: "auth.login", OK: true, IP: auth.ClientIP(r),
+	})
+	writeJSON(w, http.StatusOK, loginResponse{User: user, CSRFToken: sess.CSRFToken})
+}
+
+type verifyTwoFactorLoginRequest struct {
+	ChallengeToken string `json:"challenge_token"`
+	Code           string `json:"code"`
+}
+
+func (s *Server) handleVerifyTwoFactorLogin(w http.ResponseWriter, r *http.Request) {
+	var req verifyTwoFactorLoginRequest
+	if err := decode(r, &req); err != nil {
+		s.fail(w, err)
+		return
+	}
+	userID, err := s.auth.ConsumeLoginChallenge(req.ChallengeToken, auth.ClientIP(r), r.UserAgent())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	totp, err := s.store.UserTOTP(r.Context(), userID)
+	if err != nil || !totp.Enabled || !auth.VerifyTOTP(totp.Secret, req.Code, time.Now()) {
+		s.store.Audit(r.Context(), store.AuditEntry{
+			Actor: "2fa-challenge", Action: "auth.login.2fa", OK: false,
+			Detail: auth.ErrInvalidTOTP.Error(), IP: auth.ClientIP(r),
+		})
+		writeErr(w, http.StatusUnauthorized, auth.ErrInvalidTOTP.Error())
+		return
+	}
+	user, err := s.store.UserByID(r.Context(), userID)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	s.auth.CompleteLoginChallenge(req.ChallengeToken)
+	sess, err := s.auth.CreateLoginSession(r.Context(), user, auth.ClientIP(r), r.UserAgent())
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	s.auth.SetSessionCookie(w, sess)
+	s.store.Audit(r.Context(), store.AuditEntry{
+		Actor: user.Username, Action: "auth.login", OK: true,
+		Detail: "已通过双重验证", IP: auth.ClientIP(r),
 	})
 	writeJSON(w, http.StatusOK, loginResponse{User: user, CSRFToken: sess.CSRFToken})
 }
@@ -192,4 +255,108 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	s.auth.ClearSessionCookie(w)
 	s.audit(r, "auth.password", user.Username, "密码已修改，所有会话已失效", true)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "relogin": true})
+}
+
+func (s *Server) handleTwoFactorStatus(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFrom(r.Context())
+	totp, err := s.store.UserTOTP(r.Context(), user.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false})
+		return
+	}
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled": totp.Enabled, "confirmed_at": totp.ConfirmedAt,
+	})
+}
+
+func (s *Server) handleTwoFactorSetup(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFrom(r.Context())
+	if current, err := s.store.UserTOTP(r.Context(), user.ID); err == nil && current.Enabled {
+		writeErr(w, http.StatusConflict, "双重验证已经启用，如需更换验证器请先关闭")
+		return
+	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.fail(w, err)
+		return
+	}
+	secret, err := auth.GenerateTOTPSecret()
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if err := s.store.SavePendingTOTP(r.Context(), user.ID, secret); err != nil {
+		s.fail(w, err)
+		return
+	}
+	s.audit(r, "auth.2fa.setup", user.Username, "已生成待确认密钥", true)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"secret": secret, "otpauth_uri": auth.TOTPUri("Panel", user.Username, secret),
+	})
+}
+
+type twoFactorCodeRequest struct {
+	Code string `json:"code"`
+}
+
+func (s *Server) handleTwoFactorEnable(w http.ResponseWriter, r *http.Request) {
+	var req twoFactorCodeRequest
+	if err := decode(r, &req); err != nil {
+		s.fail(w, err)
+		return
+	}
+	user := auth.UserFrom(r.Context())
+	totp, err := s.store.UserTOTP(r.Context(), user.ID)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if !auth.VerifyTOTP(totp.Secret, req.Code, time.Now()) {
+		s.audit(r, "auth.2fa.enable", user.Username, auth.ErrInvalidTOTP.Error(), false)
+		writeErr(w, http.StatusBadRequest, auth.ErrInvalidTOTP.Error())
+		return
+	}
+	if err := s.store.EnableTOTP(r.Context(), user.ID); err != nil {
+		s.fail(w, err)
+		return
+	}
+	s.audit(r, "auth.2fa.enable", user.Username, "双重验证已启用", true)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+type disableTwoFactorRequest struct {
+	Password string `json:"password"`
+	Code     string `json:"code"`
+}
+
+func (s *Server) handleTwoFactorDisable(w http.ResponseWriter, r *http.Request) {
+	var req disableTwoFactorRequest
+	if err := decode(r, &req); err != nil {
+		s.fail(w, err)
+		return
+	}
+	user := auth.UserFrom(r.Context())
+	if err := auth.VerifyUserPassword(user, req.Password); err != nil {
+		s.audit(r, "auth.2fa.disable", user.Username, err.Error(), false)
+		writeErr(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	totp, err := s.store.UserTOTP(r.Context(), user.ID)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if !totp.Enabled || !auth.VerifyTOTP(totp.Secret, req.Code, time.Now()) {
+		s.audit(r, "auth.2fa.disable", user.Username, auth.ErrInvalidTOTP.Error(), false)
+		writeErr(w, http.StatusBadRequest, auth.ErrInvalidTOTP.Error())
+		return
+	}
+	if err := s.store.DeleteTOTP(r.Context(), user.ID); err != nil {
+		s.fail(w, err)
+		return
+	}
+	s.audit(r, "auth.2fa.disable", user.Username, "双重验证已关闭", true)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

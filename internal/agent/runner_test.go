@@ -195,11 +195,8 @@ func TestMessageStartCarriesNoID(t *testing.T) {
 	r.Run(ctx, out, ChatRequest{
 		ConversationID: "c1",
 		Messages: []uiMessage{{
-			Role: "user",
-			Parts: []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			}{{Type: "text", Text: "你好"}},
+			Role:  "user",
+			Parts: []uiPart{{Type: "text", Text: "你好"}},
 		}},
 	}, "tester")
 

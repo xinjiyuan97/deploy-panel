@@ -55,6 +55,13 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
+	// Runtime settings include API keys, OAuth/SMTP credentials and TOTP
+	// secrets. Tighten existing databases too; relying on the process umask can
+	// leave a freshly created SQLite file group/world-readable.
+	if err := os.Chmod(path, 0o600); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("protect sqlite file: %w", err)
+	}
 	if _, err := db.Exec(schemaSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)

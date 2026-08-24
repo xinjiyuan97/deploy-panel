@@ -35,8 +35,10 @@ func NewOpenAIProvider(baseURL, apiKey, model string) *OpenAIProvider {
 func (p *OpenAIProvider) Name() string { return "openai" }
 
 type oaMessage struct {
-	Role       string       `json:"role"`
-	Content    string       `json:"content,omitempty"`
+	Role string `json:"role"`
+	// Content is a plain string for most turns and an array of content blocks
+	// when a user turn carries images — the multimodal shape the API expects.
+	Content    any          `json:"content,omitempty"`
 	ToolCalls  []oaToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string       `json:"tool_call_id,omitempty"`
 	Name       string       `json:"name,omitempty"`
@@ -75,7 +77,7 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, emit func(Chun
 			}
 			messages = append(messages, msg)
 		default:
-			messages = append(messages, oaMessage{Role: "user", Content: m.Content})
+			messages = append(messages, oaUserMessage(m))
 		}
 	}
 
@@ -221,6 +223,30 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req Request, emit func(Chun
 		completion.StopReason = "tool_calls"
 	}
 	return completion, nil
+}
+
+// oaUserMessage builds a user turn, switching to the multimodal array form only
+// when there are images. A plain string is kept otherwise, because some
+// OpenAI-compatible servers (older vLLM builds, a few gateways) reject the array
+// form outright and the panel should keep working against them.
+func oaUserMessage(m Msg) oaMessage {
+	if len(m.Attachments) == 0 {
+		return oaMessage{Role: "user", Content: m.Content}
+	}
+
+	blocks := make([]map[string]any, 0, len(m.Attachments)+1)
+	for _, att := range m.Attachments {
+		blocks = append(blocks, map[string]any{
+			"type": "image_url",
+			"image_url": map[string]any{
+				"url": "data:" + att.MediaType + ";base64," + att.Data,
+			},
+		})
+	}
+	if strings.TrimSpace(m.Content) != "" {
+		blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
+	}
+	return oaMessage{Role: "user", Content: blocks}
 }
 
 func firstNonEmpty(values ...string) string {

@@ -164,6 +164,37 @@ func (s *Server) handleNginxReload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": err == nil, "output": out})
 }
 
+func (s *Server) handleNginxStatus(w http.ResponseWriter, r *http.Request) {
+	features, err := s.settings.Features(r.Context())
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if !features.NginxMonitorEnabled {
+		writeErr(w, http.StatusForbidden, "Nginx 运行监控尚未启用")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.nginxMon.Status(r.Context()))
+}
+
+func (s *Server) handleNginxLogs(w http.ResponseWriter, r *http.Request) {
+	features, err := s.settings.Features(r.Context())
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if !features.NginxMonitorEnabled {
+		writeErr(w, http.StatusForbidden, "Nginx 运行监控尚未启用")
+		return
+	}
+	logs, err := s.nginxMon.Logs(r.Context(), r.URL.Query().Get("kind"), queryInt(r, "lines", 200))
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, logs)
+}
+
 func (s *Server) handleNginxBackups(w http.ResponseWriter, r *http.Request) {
 	backups, err := s.store.ListNginxBackups(r.Context(),
 		r.URL.Query().Get("path"), queryInt(r, "limit", 30))

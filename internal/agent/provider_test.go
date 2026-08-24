@@ -202,6 +202,52 @@ func TestBuildAnthropicMessagesBatchesToolResults(t *testing.T) {
 	}
 }
 
+func TestBuildAnthropicMessagesSendsImageBlocks(t *testing.T) {
+	msgs := buildAnthropicMessages([]Msg{{
+		Role:    "user",
+		Content: "这个报错是什么意思？",
+		Attachments: []Attachment{
+			{MediaType: "image/png", Filename: "shot.png", Data: "AAAA"},
+		},
+	}})
+
+	if len(msgs) != 1 {
+		t.Fatalf("应产生 1 条消息: %+v", msgs)
+	}
+	blocks := msgs[0]["content"].([]map[string]any)
+	if len(blocks) != 2 {
+		t.Fatalf("应有图片块 + 文本块，实际 %d", len(blocks))
+	}
+
+	// Image before text: it grounds the answer better, and it is the ordering
+	// both vendors' own examples use.
+	if blocks[0]["type"] != "image" {
+		t.Errorf("图片应排在文本之前: %+v", blocks[0])
+	}
+	source := blocks[0]["source"].(map[string]any)
+	if source["type"] != "base64" || source["media_type"] != "image/png" || source["data"] != "AAAA" {
+		t.Errorf("图片块格式不正确: %+v", source)
+	}
+	if blocks[1]["type"] != "text" {
+		t.Errorf("第二块应为文本: %+v", blocks[1])
+	}
+}
+
+// A screenshot with no typed text is a real turn and must not be dropped.
+func TestBuildAnthropicMessagesKeepsImageOnlyTurn(t *testing.T) {
+	msgs := buildAnthropicMessages([]Msg{{
+		Role:        "user",
+		Attachments: []Attachment{{MediaType: "image/png", Data: "AAAA"}},
+	}})
+
+	if len(msgs) != 1 {
+		t.Fatalf("只有图片的消息不应被丢弃: %+v", msgs)
+	}
+	if blocks := msgs[0]["content"].([]map[string]any); len(blocks) != 1 {
+		t.Errorf("应只有图片块，实际 %d 块", len(blocks))
+	}
+}
+
 // ---------------------------------------------------------------- openai
 
 const openAIStream = `data: {"choices":[{"delta":{"reasoning_content":"想一下"},"finish_reason":null}]}
@@ -283,6 +329,35 @@ func TestOpenAIRequestShapesToolsAndMessages(t *testing.T) {
 	fn := tools[0].(map[string]any)["function"].(map[string]any)
 	if fn["name"] != "list_apps" {
 		t.Errorf("工具名错误: %v", fn["name"])
+	}
+}
+
+func TestOpenAIUserMessageShape(t *testing.T) {
+	// Without images the content stays a plain string: some OpenAI-compatible
+	// servers reject the array form outright, and the panel has to keep working
+	// against them.
+	plain := oaUserMessage(Msg{Role: "user", Content: "有哪些应用"})
+	if _, ok := plain.Content.(string); !ok {
+		t.Errorf("无附件时 content 应为字符串，实际 %T", plain.Content)
+	}
+
+	withImage := oaUserMessage(Msg{
+		Role:        "user",
+		Content:     "看看这个",
+		Attachments: []Attachment{{MediaType: "image/png", Data: "AAAA"}},
+	})
+	blocks, ok := withImage.Content.([]map[string]any)
+	if !ok {
+		t.Fatalf("有附件时 content 应为数组，实际 %T", withImage.Content)
+	}
+	if len(blocks) != 2 || blocks[0]["type"] != "image_url" {
+		t.Fatalf("应有 image_url 块: %+v", blocks)
+	}
+
+	// OpenAI wants the full data: URL here, unlike Anthropic's split source object.
+	imageURL := blocks[0]["image_url"].(map[string]any)["url"].(string)
+	if imageURL != "data:image/png;base64,AAAA" {
+		t.Errorf("image_url 应为完整 data URL，实际 %q", imageURL)
 	}
 }
 

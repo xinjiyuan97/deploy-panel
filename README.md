@@ -1,6 +1,6 @@
 # Panel
 
-一个面向单机和小规模服务器的轻量级控制面板：用一个 Go 二进制管理 Web 终端、nginx、蓝绿部署、定时任务和运维 Agent。
+一个面向单机和小规模服务器的轻量级控制面板：用一个 Go 二进制管理 Web 终端、Nginx、蓝绿部署、定时任务、常用软件安装和运维 Agent。
 
 前端由 React 构建并通过 `go:embed` 打包，运行时只需要一个可执行文件和一个数据目录。状态、审计记录与配置备份保存在 SQLite 中，无需额外数据库。
 
@@ -12,11 +12,13 @@
 | 模块 | 能力 |
 | --- | --- |
 | 应用部署 | 上传二进制、SHA-256 校验、blue/green 双槽、健康检查、按权重灰度、快速回滚 |
-| nginx | 可视化与源码编辑、受管目录隔离、写前备份、`nginx -t` 校验失败自动恢复 |
+| Nginx | 可视化与源码编辑、写前备份、`nginx -t` 失败自动恢复、运行状态与 access/error/journal 日志监控 |
+| 快捷安装 | 通过 apt、dnf、yum 或 apk 安装 Nginx、Docker、MySQL、PostgreSQL、Redis |
 | Web 终端 | 服务端 PTY 会话、断线继续运行、重连回放、多客户端共享、会话自动回收 |
 | 定时任务 | Cron 调度、手动触发、超时终止整个进程组、输出与执行历史 |
-| 运维 Agent | Anthropic 或 OpenAI 兼容接口、SSE 流式对话、只读/变更/命令三级权限 |
-| 安全与审计 | bcrypt、HttpOnly 会话、CSRF、WebSocket Origin 校验、登录限流、操作审计 |
+| 运维 Agent | Anthropic 或 OpenAI 兼容接口、SSE 流式对话、图片与文本附件、只读/变更/命令三级权限 |
+| 外部接入 | 飞书、钉钉、标准 OAuth2 登录，SMTP/STARTTLS/隐式 TLS 邮件配置与发送测试 |
+| 安全与审计 | bcrypt、TOTP 2FA、HttpOnly 会话、CSRF、OAuth state、登录限流、操作审计 |
 
 Panel 更适合个人服务器或小团队的少量 Linux 主机；它不是多租户 PaaS，也不提供 Kubernetes 编排。
 
@@ -63,8 +65,8 @@ log.Fatal(http.ListenAndServe(":"+port, nil))
 ### 构建与安装
 
 ```bash
-git clone --recurse-submodules https://github.com/xinjiyuan97/deployment.git
-cd deployment
+git clone --recurse-submodules https://github.com/xinjiyuan97/deploy-panel.git
+cd deploy-panel
 
 make deps
 make build
@@ -171,6 +173,30 @@ sudo panel -config /etc/panel/config.json -reset-password admin
 }
 ```
 
+### 快捷安装
+
+「系统工具 → 快捷安装」提供 Nginx、Docker、MySQL、PostgreSQL 和 Redis 的发行版软件包安装。它只使用本机已有的 apt、dnf、yum 或 apk，不执行远程 `curl | sh` 脚本。
+
+这项能力默认关闭。启用后，每次安装仍会先展示完整命令，并要求输入类似 `INSTALL nginx` 的确认文字。任务在后台运行，同一软件不会并发安装，结果、退出码和截断后的输出会保存在 SQLite 与审计日志中。快捷安装要求 Panel 以 root 身份运行。
+
+### OAuth、SMTP 与 2FA
+
+运行时集成统一在「设置」的二级页面管理：
+
+- OAuth 支持飞书、钉钉和标准 OAuth2 Authorization Code 流程；Client Secret 只在服务端保存，读取接口仅返回是否已配置；
+- 第三方身份不会自动创建管理员，配置的用户名字段必须映射到一个现有、未禁用的本地账号；
+- OAuth 登录使用一次性 state 并绑定 HttpOnly Cookie；启用了 TOTP 的本地账号在 OAuth 回调后仍需通过动态验证码；
+- SMTP 支持 STARTTLS、隐式 TLS 和明文连接，可在页面中发送测试邮件；密码不会返回浏览器；
+- TOTP 密钥需要先用验证器生成的有效验证码确认，关闭 2FA 需要同时提供当前密码和动态验证码。
+
+生产环境建议在配置文件中设置公开的 `base_url`，确保 OAuth 回调地址稳定：
+
+```json
+{
+  "base_url": "https://panel.example.com"
+}
+```
+
 ### 非 root 运行
 
 默认 systemd unit 以 root 运行，因为 Panel 需要写 nginx 配置、创建 systemd unit 和打开高权限终端。若要降低权限，请：
@@ -191,9 +217,13 @@ Panel 按“获得管理员会话即获得服务器管理能力”的模型设�
 - 配置写入使用临时文件与原子替换，`nginx -t` 失败时自动恢复；
 - 上传文件有大小限制并记录 SHA-256；定时任务超时会终止整个进程组；
 - Agent 的变更工具默认关闭，任意命令还需要用户逐条确认；
+- 快捷安装、OAuth 登录和邮件通知总开关默认关闭，安装命令来自固定白名单；
+- OAuth 和 SMTP 密钥不会通过读取接口返回，空白密钥字段表示保留原值；
+- TOTP 2FA 同时保护密码登录与 OAuth 登录；
+- SQLite 文件会被收紧为 `0600`；其中仍包含 OAuth、SMTP、Agent 与 TOTP 密钥，备份时应按敏感数据保护；
 - 重要操作写入 SQLite 审计日志。
 
-当前未内置 TOTP、IP 白名单和多用户细粒度 RBAC。请在 nginx、VPN 或零信任网关层补充网络访问控制。
+当前未内置 IP 白名单和多用户细粒度 RBAC。请在 Nginx、VPN 或零信任网关层补充网络访问控制。
 
 如发现安全问题，请不要公开可利用细节，优先通过仓库所有者可用的私密渠道报告。
 
@@ -225,11 +255,13 @@ cmd/panel/          程序入口与服务装配
 internal/api/       HTTP 与 WebSocket API
 internal/auth/      登录、会话、CSRF 与限流
 internal/deploy/    systemd、版本与蓝绿发布编排
+internal/installer/ 固定软件目录、后台安装任务与输出限制
 internal/nginxcfg/  nginx 解析、验证、备份和灰度配置
 internal/terminal/  PTY 与 WebSocket 会话
 internal/scheduler/ 定时任务调度
 internal/agent/     模型适配、工具与对话循环
 internal/store/     SQLite schema 与数据访问
+internal/systemsettings/ 功能开关、OAuth、SMTP 配置与邮件测试
 web/                React 前端
 deploy/             配置示例与 systemd unit
 ```

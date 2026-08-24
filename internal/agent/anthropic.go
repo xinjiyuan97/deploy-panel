@@ -259,13 +259,27 @@ func buildAnthropicMessages(msgs []Msg) []map[string]any {
 
 		default:
 			flushResults()
-			if strings.TrimSpace(m.Content) == "" {
+			if strings.TrimSpace(m.Content) == "" && len(m.Attachments) == 0 {
 				continue
 			}
-			out = append(out, map[string]any{
-				"role":    "user",
-				"content": []map[string]any{{"type": "text", "text": m.Content}},
-			})
+
+			blocks := make([]map[string]any, 0, len(m.Attachments)+1)
+			// Images first: putting them before the question measurably improves
+			// how well the model grounds its answer in the picture.
+			for _, att := range m.Attachments {
+				blocks = append(blocks, map[string]any{
+					"type": "image",
+					"source": map[string]any{
+						"type":       "base64",
+						"media_type": att.MediaType,
+						"data":       att.Data,
+					},
+				})
+			}
+			if strings.TrimSpace(m.Content) != "" {
+				blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
+			}
+			out = append(out, map[string]any{"role": "user", "content": blocks})
 		}
 	}
 	flushResults()

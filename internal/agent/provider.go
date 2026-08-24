@@ -22,6 +22,22 @@ type Msg struct {
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`   // assistant turns
 	ToolCallID string     `json:"tool_call_id,omitempty"` // tool results
 	ToolName   string     `json:"tool_name,omitempty"`
+	// Attachments ride along with a user turn. Only images land here: text
+	// files are folded into Content at send time, so history stays cheap and
+	// still works against a model with no vision at all.
+	Attachments []Attachment `json:"attachments,omitempty"`
+}
+
+// Attachment is an image the operator dropped into the composer.
+//
+// The bytes are kept inline as base64 rather than as a link: both APIs want
+// them inline anyway, and a panel-hosted URL would have to be fetched by the
+// provider from an address that is usually behind a firewall.
+type Attachment struct {
+	MediaType string `json:"media_type"`
+	Filename  string `json:"filename,omitempty"`
+	// Data is raw base64, without the `data:<type>;base64,` prefix.
+	Data string `json:"data"`
 }
 
 type ToolCall struct {

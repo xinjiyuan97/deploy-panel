@@ -49,7 +49,7 @@ func TestDecodeLenientAcceptsFullChatMessages(t *testing.T) {
 	}`
 
 	var req agent.ChatRequest
-	if err := decodeLenient(request(body), &req); err != nil {
+	if err := decodeLenient(request(body), &req, defaultMaxBodyBytes); err != nil {
 		t.Fatalf("完整的 ChatMessage 应被接受: %v", err)
 	}
 
@@ -73,7 +73,7 @@ func TestDecodeLenientReadsToolApproval(t *testing.T) {
 		"messages": [],
 		"conversation_id": "c1",
 		"tool_approval": {"call_id": "call_sh", "approved": true}
-	}`), &req)
+	}`), &req, defaultMaxBodyBytes)
 	if err != nil {
 		t.Fatal(err)
 	}

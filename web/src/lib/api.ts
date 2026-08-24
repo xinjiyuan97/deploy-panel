@@ -108,6 +108,13 @@ export type User = {
   last_login_at: string | null
 }
 
+export type LoginResult = {
+  user?: User
+  csrf_token?: string
+  requires_2fa?: boolean
+  challenge_token?: string
+}
+
 export type Bootstrap = {
   needs_setup: boolean
   user: User | null
@@ -213,6 +220,101 @@ export type NginxBackup = {
   note: string
   created_at: string
   size: number
+}
+
+export type NginxStatus = {
+  available: boolean
+  version: string
+  config_ok: boolean
+  config_test: string
+  loaded: boolean
+  active_state: string
+  sub_state: string
+  main_pid: number
+  restarts: number
+  memory_bytes: number
+  since: string
+  error?: string
+  checked_at: string
+}
+
+export type NginxLogs = {
+  kind: 'access' | 'error' | 'journal'
+  source: string
+  content: string
+  lines: number
+  fetched_at: string
+}
+
+export type FeatureSettings = {
+  quick_install_enabled: boolean
+  nginx_monitor_enabled: boolean
+  oauth_login_enabled: boolean
+  smtp_enabled: boolean
+}
+
+export type OAuthProviderSettings = {
+  enabled: boolean
+  client_id: string
+  client_secret?: string
+  has_client_secret: boolean
+  authorization_url: string
+  token_url: string
+  user_info_url: string
+  scopes: string
+  username_claim: string
+}
+
+export type OAuthSettings = {
+  feishu: OAuthProviderSettings
+  dingtalk: OAuthProviderSettings
+  generic: OAuthProviderSettings
+}
+
+export type OAuthSettingsResponse = {
+  settings: OAuthSettings
+  callback_urls: Record<keyof OAuthSettings, string>
+}
+
+export type SMTPSettings = {
+  enabled: boolean
+  host: string
+  port: number
+  username: string
+  password?: string
+  has_password: boolean
+  from_name: string
+  from_address: string
+  tls_mode: 'starttls' | 'tls' | 'none'
+}
+
+export type TwoFactorStatus = {
+  enabled: boolean
+  confirmed_at?: string | null
+}
+
+export type InstallerPackage = {
+  id: string
+  name: string
+  description: string
+  command: string
+  installed: boolean
+  available: boolean
+  confirm: string
+}
+
+export type InstallJob = {
+  id: number
+  package_id: string
+  package_name: string
+  command: string
+  status: 'pending' | 'running' | 'success' | 'failed'
+  output: string
+  exit_code: number | null
+  actor: string
+  started_at: string | null
+  finished_at: string | null
+  created_at: string
 }
 
 export type App = {
@@ -376,7 +478,12 @@ export const api = {
 
   auth: {
     login: (username: string, password: string) =>
-      post<{ user: User; csrf_token: string }>('/api/auth/login', { username, password }),
+      post<LoginResult>('/api/auth/login', { username, password }),
+    verify2FA: (challengeToken: string, code: string) =>
+      post<LoginResult>('/api/auth/2fa/verify', {
+        challenge_token: challengeToken,
+        code,
+      }),
     setup: (username: string, password: string) =>
       post<{ user: User; csrf_token: string }>('/api/auth/setup', { username, password }),
     logout: () => post<{ ok: boolean }>('/api/auth/logout'),
@@ -385,11 +492,37 @@ export const api = {
         old_password: oldPassword,
         new_password: newPassword,
       }),
+    twoFactorStatus: () => get<TwoFactorStatus>('/api/auth/2fa'),
+    setupTwoFactor: () => post<{ secret: string; otpauth_uri: string }>('/api/auth/2fa/setup'),
+    enableTwoFactor: (code: string) => post<{ ok: boolean }>('/api/auth/2fa/enable', { code }),
+    disableTwoFactor: (password: string, code: string) =>
+      post<{ ok: boolean }>('/api/auth/2fa/disable', { password, code }),
+    oauthProviders: () => get<{ providers: Array<{ id: string; name: string; start_url: string }> }>('/api/auth/oauth/providers'),
   },
 
   system: {
     overview: (signal?: AbortSignal) => get<SystemOverview>('/api/system/overview', signal),
     audit: (limit = 100) => get<{ entries: AuditEntry[] }>(`/api/system/audit?limit=${limit}`),
+    installers: (limit = 20) =>
+      get<{
+        enabled: boolean
+        manager: string
+        packages: InstallerPackage[]
+        jobs: InstallJob[]
+      }>(`/api/system/installers?limit=${limit}`),
+    install: (id: string, confirm: string) =>
+      post<InstallJob>(`/api/system/installers/${encodeURIComponent(id)}`, { confirm }),
+    installJob: (id: number) => get<InstallJob>(`/api/system/install-jobs/${id}`),
+  },
+
+  settings: {
+    features: () => get<FeatureSettings>('/api/settings/features'),
+    saveFeatures: (payload: FeatureSettings) => put<FeatureSettings>('/api/settings/features', payload),
+    oauth: () => get<OAuthSettingsResponse>('/api/settings/oauth'),
+    saveOAuth: (payload: OAuthSettings) => put<OAuthSettingsResponse>('/api/settings/oauth', payload),
+    smtp: () => get<SMTPSettings>('/api/settings/smtp'),
+    saveSMTP: (payload: SMTPSettings) => put<SMTPSettings>('/api/settings/smtp', payload),
+    testSMTP: (recipient: string) => post<{ ok: boolean }>('/api/settings/smtp/test', { recipient }),
   },
 
   nginx: {
@@ -420,6 +553,9 @@ export const api = {
     render: (tree: NginxNode[]) => post<{ content: string }>('/api/nginx/render', { tree }),
     test: () => post<{ ok: boolean; output: string }>('/api/nginx/test'),
     reload: () => post<{ ok: boolean; output: string }>('/api/nginx/reload'),
+    status: () => get<NginxStatus>('/api/nginx/status'),
+    logs: (kind: NginxLogs['kind'], lines = 200) =>
+      get<NginxLogs>(`/api/nginx/logs?kind=${kind}&lines=${lines}`),
     backups: (path?: string) =>
       get<{ backups: NginxBackup[] }>(
         `/api/nginx/backups${path ? `?path=${encodeURIComponent(path)}` : ''}`,

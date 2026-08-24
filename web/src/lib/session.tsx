@@ -16,7 +16,8 @@ type SessionState = {
   needsSetup: boolean
   features: Bootstrap['features']
   error: string | null
-  login: (username: string, password: string) => Promise<void>
+  login: (username: string, password: string) => Promise<string | null>
+  verifyTwoFactor: (challengeToken: string, code: string) => Promise<void>
   setup: (username: string, password: string) => Promise<void>
   logout: () => Promise<void>
   refresh: () => Promise<void>
@@ -74,6 +75,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(async (username: string, password: string) => {
     const result = await api.auth.login(username, password)
+    if (result.requires_2fa && result.challenge_token) return result.challenge_token
+    if (!result.user || !result.csrf_token) throw new Error('登录响应不完整')
+    setCsrfToken(result.csrf_token)
+    setUser(result.user)
+    setNeedsSetup(false)
+    return null
+  }, [])
+
+  const verifyTwoFactor = useCallback(async (challengeToken: string, code: string) => {
+    const result = await api.auth.verify2FA(challengeToken, code)
+    if (!result.user || !result.csrf_token) throw new Error('二步验证响应不完整')
     setCsrfToken(result.csrf_token)
     setUser(result.user)
     setNeedsSetup(false)
@@ -96,8 +108,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const value = useMemo<SessionState>(
-    () => ({ loading, user, needsSetup, features, error, login, setup, logout, refresh }),
-    [loading, user, needsSetup, features, error, login, setup, logout, refresh],
+    () => ({ loading, user, needsSetup, features, error, login, verifyTwoFactor, setup, logout, refresh }),
+    [loading, user, needsSetup, features, error, login, verifyTwoFactor, setup, logout, refresh],
   )
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>

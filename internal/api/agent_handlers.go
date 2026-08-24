@@ -45,7 +45,7 @@ func (s *Server) handleSaveAgentSettings(w http.ResponseWriter, r *http.Request)
 // events, so failures are delivered as an `error` event instead.
 func (s *Server) handleAgentChat(w http.ResponseWriter, r *http.Request) {
 	var req agent.ChatRequest
-	if err := decodeLenient(r, &req); err != nil {
+	if err := decodeLenient(r, &req, chatMaxBodyBytes); err != nil {
 		s.fail(w, err)
 		return
 	}

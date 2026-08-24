@@ -1,4 +1,4 @@
-import { createSSETransport, useChat, type ChatMessage } from '@agent-chat/core'
+import { createSSETransport, useAttachments, useChat, type ChatMessage } from '@agent-chat/core'
 import {
   ChatContainer,
   ChatMessageList,
@@ -65,7 +65,24 @@ export default function AgentPage() {
         url: '/api/agent/chat',
         credentials: 'same-origin',
         headers: () => ({ 'X-CSRF-Token': getCsrfToken() }),
-        body: () => ({ conversation_id: conversationRef.current }),
+        // The server rebuilds trusted history from SQLite, so sending every
+        // previous data-URL attachment again only makes the request grow by
+        // several megabytes per turn. Keep the newest user turn, which is the
+        // only client-owned message the endpoint consumes.
+        prepareBody: (request) => {
+          let latestUser: ChatMessage | undefined
+          for (let i = request.messages.length - 1; i >= 0; i -= 1) {
+            if (request.messages[i]?.role === 'user') {
+              latestUser = request.messages[i]
+              break
+            }
+          }
+          return {
+            messages: latestUser ? [latestUser] : [],
+            conversation_id: conversationRef.current,
+            ...request.body,
+          }
+        },
       }),
     [],
   )
@@ -73,6 +90,28 @@ export default function AgentPage() {
   const chat = useChat({
     transport,
     onError: (error) => toast.error('对话出错', error.message),
+  })
+
+  // Files are inlined as data URLs rather than uploaded to a panel endpoint:
+  // both provider APIs want the bytes inline anyway, and a panel-hosted URL
+  // would have to be fetched by the provider from an address that is usually
+  // behind a firewall.
+  //
+  // The limits here mirror the server's (internal/agent/attachments.go). They
+  // are duplicated on purpose: the client catches an oversized file before a
+  // 6MB request body goes over the wire, and the server enforces it regardless.
+  const attachments = useAttachments({
+    accept: ATTACHMENT_ACCEPT,
+    maxSize: 4 * 1024 * 1024,
+    maxFiles: 4,
+    onError: (code, file) => {
+      const reason = {
+        'too-large': '超过 4MB',
+        'wrong-type': '不支持这种文件类型',
+        'too-many': '一次最多 4 个文件',
+      }[code] ?? `读取失败：${code}`
+      toast.error(`${file.name}：${reason}`)
+    },
   })
 
   // Restore whatever was in this conversation. A 404 just means it is new.
@@ -169,7 +208,7 @@ export default function AgentPage() {
           )}
 
           <div className="ml-auto flex items-center gap-2">
-            <Link to="/settings" className="text-xs text-cc-accent hover:underline">
+            <Link to="/settings/agent" className="text-xs text-cc-accent hover:underline">
               Agent 设置
             </Link>
             <Button
@@ -188,7 +227,7 @@ export default function AgentPage() {
             <AlertTriangle size={14} className="mt-px shrink-0" />
             <span>
               还没有接入真实模型，当前回复来自内置的 mock provider。到{' '}
-              <Link to="/settings" className="underline">
+              <Link to="/settings/agent" className="underline">
                 设置 → Agent
               </Link>{' '}
               里选择 provider 并填入 API Key。
@@ -213,17 +252,55 @@ export default function AgentPage() {
             </ChatMessageList>
           </ChatViewport>
 
-          <PromptInput
-            placeholder="问点什么，比如「my-api 现在灰度多少？」"
-            streaming={chat.isLoading}
-            onStop={chat.stop}
-            onSubmit={(text) => void chat.send(text)}
-          />
+          {/* PromptInput itself stays width:100%; this host wrapper provides
+              genuine outer spacing around its bordered composer and lines it
+              up with ChatViewport's message measure. */}
+          <div className="mx-auto w-full max-w-cc-measure px-4 pb-5 pt-2 sm:px-6">
+            <PromptInput
+              placeholder="问点什么，或把日志、截图拖进来"
+              streaming={chat.isLoading}
+              onStop={chat.stop}
+              attachments={attachments}
+              showImageButton
+              onSubmit={(text, options) => void chat.send(text, { parts: options.parts })}
+            />
+          </div>
         </ChatContainer>
       </div>
     </ChatThemeProvider>
   )
 }
+
+/**
+ * What the composer accepts.
+ *
+ * Images go to the model as images; text files are inlined into the message
+ * server-side, which costs a fraction of the tokens and works even against a
+ * model with no vision. The extension list is there because browsers report an
+ * empty or useless media type for .log / .conf / .env.
+ */
+const ATTACHMENT_ACCEPT = [
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'text/*',
+  '.log',
+  '.txt',
+  '.conf',
+  '.cfg',
+  '.ini',
+  '.env',
+  '.md',
+  '.json',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.sh',
+  '.sql',
+  '.csv',
+  '.xml',
+].join(',')
 
 const EXAMPLES = [
   '当前有哪些应用？各自的灰度状态如何？',

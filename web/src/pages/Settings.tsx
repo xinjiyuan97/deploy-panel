@@ -1,5 +1,6 @@
-import { KeyRound, Save, ShieldAlert } from 'lucide-react'
+import { Copy, KeyRound, Mail, Save, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import { useParams } from 'react-router-dom'
 
 import { Page } from '@/components/Layout'
 import {
@@ -14,7 +15,14 @@ import {
   Textarea,
   Toggle,
 } from '@/components/ui'
-import { api, type AgentSettings } from '@/lib/api'
+import {
+  api,
+  type AgentSettings,
+  type FeatureSettings,
+  type OAuthProviderSettings,
+  type OAuthSettings,
+  type SMTPSettings,
+} from '@/lib/api'
 import { formatRelative } from '@/lib/format'
 import { useSession } from '@/lib/session'
 import { useToast } from '@/lib/toast'
@@ -23,14 +31,51 @@ import { useResource } from '@/lib/useResource'
 const ANTHROPIC_MODELS = ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5', 'claude-opus-4-8']
 
 export default function SettingsPage() {
+  const { section = 'general' } = useParams<{ section: string }>()
+  const page = {
+    general: { title: '功能开关', description: '控制高权限和外部接入能力', content: <FeatureSettingsCard /> },
+    agent: { title: 'Agent 设置', description: '模型接入、权限与系统提示', content: <AgentSettingsCard /> },
+    oauth: { title: 'OAuth 接入', description: '配置飞书、钉钉和标准 OAuth2 Provider', content: <OAuthSettingsCard /> },
+    smtp: { title: 'SMTP 邮件', description: '配置通知邮件服务器并发送测试邮件', content: <SMTPSettingsCard /> },
+    security: { title: '账号与 2FA', description: '修改密码并管理验证器动态验证码', content: <><TwoFactorCard /><PasswordCard /></> },
+    audit: { title: '审计日志', description: '查看面板内的敏感操作和执行结果', content: <AuditCard /> },
+  }[section] ?? { title: '设置', description: 'Panel 设置', content: <FeatureSettingsCard /> }
+
   return (
-    <Page title="设置" description="Agent 接入、账号安全与操作审计">
-      <div className="space-y-4">
-        <AgentSettingsCard />
-        <PasswordCard />
-        <AuditCard />
-      </div>
+    <Page title={page.title} description={page.description}>
+      <div className="space-y-4">{page.content}</div>
     </Page>
+  )
+}
+
+function FeatureSettingsCard() {
+  const toast = useToast()
+  const loaded = useResource(() => api.settings.features(), [])
+  const [form, setForm] = useState<FeatureSettings | null>(null)
+  const [busy, setBusy] = useState(false)
+  useEffect(() => { if (loaded.data) setForm(loaded.data) }, [loaded.data])
+  if (loaded.initial || !form) return <Loading />
+
+  const set = (key: keyof FeatureSettings, value: boolean) => setForm((old) => old ? { ...old, [key]: value } : old)
+  async function save() {
+    setBusy(true)
+    try {
+      setForm(await api.settings.saveFeatures(form!))
+      toast.success('功能开关已保存')
+    } catch (err) { toast.error(err instanceof Error ? err.message : '保存失败') }
+    finally { setBusy(false) }
+  }
+
+  return (
+    <Card title="功能开关" description="高风险能力默认关闭；修改后立即生效" actions={<Button variant="primary" icon={<Save size={14} />} loading={busy} onClick={save}>保存</Button>}>
+      {loaded.error && <ErrorNote>{loaded.error}</ErrorNote>}
+      <div className="space-y-5">
+        <Toggle checked={form.quick_install_enabled} onChange={(v) => set('quick_install_enabled', v)} label="快捷安装" hint="允许后台执行固定的软件包安装命令。执行前仍需核对命令并输入确认文字。" />
+        <Toggle checked={form.nginx_monitor_enabled} onChange={(v) => set('nginx_monitor_enabled', v)} label="Nginx 运行与日志监控" hint="允许读取 nginx systemd 状态，以及固定路径下的 access/error/journal 日志。" />
+        <Toggle checked={form.oauth_login_enabled} onChange={(v) => set('oauth_login_enabled', v)} label="OAuth 登录接入" hint="OAuth Provider 的全局开关；各平台仍需在 OAuth 页面单独启用。" />
+        <Toggle checked={form.smtp_enabled} onChange={(v) => set('smtp_enabled', v)} label="邮件通知" hint="SMTP 的全局功能开关；连接参数与测试邮件在 SMTP 页面配置。" />
+      </div>
+    </Card>
   )
 }
 
@@ -225,6 +270,171 @@ function AgentSettingsCard() {
           hint="风险最高的一项。即便打开，每一条命令仍然需要你在对话里点击确认后才会执行。"
         />
       </div>
+    </Card>
+  )
+}
+
+type OAuthProviderKey = keyof OAuthSettings
+
+function OAuthSettingsCard() {
+  const toast = useToast()
+  const loaded = useResource(() => api.settings.oauth(), [])
+  const [form, setForm] = useState<OAuthSettings | null>(null)
+  const [active, setActive] = useState<OAuthProviderKey>('feishu')
+  const [secrets, setSecrets] = useState<Record<OAuthProviderKey, string>>({ feishu: '', dingtalk: '', generic: '' })
+  const [busy, setBusy] = useState(false)
+  useEffect(() => { if (loaded.data) setForm(loaded.data.settings) }, [loaded.data])
+  if (loaded.initial || !form) return <Loading />
+
+  const labels: Record<OAuthProviderKey, string> = { feishu: '飞书', dingtalk: '钉钉', generic: '基础 OAuth2' }
+  const provider = form[active]
+  const setProvider = <K extends keyof OAuthProviderSettings>(key: K, value: OAuthProviderSettings[K]) =>
+    setForm((old) => old ? { ...old, [active]: { ...old[active], [key]: value } } : old)
+
+  async function save() {
+    const current = form
+    if (!current) return
+    setBusy(true)
+    try {
+      const payload = Object.fromEntries((Object.keys(current) as OAuthProviderKey[]).map((key) => [
+        key, { ...current[key], client_secret: secrets[key].trim() || undefined },
+      ])) as OAuthSettings
+      const result = await api.settings.saveOAuth(payload)
+      setForm(result.settings)
+      setSecrets({ feishu: '', dingtalk: '', generic: '' })
+      toast.success('OAuth 配置已保存')
+    } catch (err) { toast.error(err instanceof Error ? err.message : '保存失败') }
+    finally { setBusy(false) }
+  }
+
+  const callback = loaded.data?.callback_urls[active] ?? ''
+  return (
+    <Card title="第三方登录 Provider" description="Client Secret 只保存在服务端，读取配置时仅返回“已配置”状态" actions={<Button variant="primary" icon={<Save size={14} />} loading={busy} onClick={save}>保存</Button>}>
+      {loaded.error && <ErrorNote>{loaded.error}</ErrorNote>}
+      <div className="mb-5 flex gap-1 border-b border-cc-border">
+        {(Object.keys(labels) as OAuthProviderKey[]).map((key) => (
+          <button key={key} type="button" onClick={() => setActive(key)} className={active === key ? 'border-b-2 border-cc-accent px-3 py-2 text-xs font-medium text-cc-accent' : 'px-3 py-2 text-xs text-cc-muted hover:text-cc-fg'}>{labels[key]}</button>
+        ))}
+      </div>
+      <div className="space-y-4">
+        <Toggle checked={provider.enabled} onChange={(v) => setProvider('enabled', v)} label={`启用${labels[active]}`} hint="Provider 默认关闭。启用前请先在第三方平台登记下面的回调地址。" />
+        <Field label="回调地址" hint="复制到第三方平台的 Redirect URI / Callback URL 白名单">
+          <div className="flex gap-2"><Input value={callback} readOnly className="font-mono text-xs" /><Button icon={<Copy size={13} />} onClick={() => { void navigator.clipboard.writeText(callback); toast.success('回调地址已复制') }}>复制</Button></div>
+        </Field>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="Client ID"><Input value={provider.client_id} onChange={(e) => setProvider('client_id', e.target.value)} autoComplete="off" /></Field>
+          <Field label="Client Secret" hint={provider.has_client_secret ? '已配置；留空表示不修改' : '尚未配置'}>
+            <div className="flex items-center gap-2"><Input type="password" value={secrets[active]} onChange={(e) => setSecrets((old) => ({ ...old, [active]: e.target.value }))} placeholder={provider.has_client_secret ? '••••••••（已保存）' : '填写密钥'} autoComplete="new-password" />{provider.has_client_secret && <Badge tone="success">已配置</Badge>}</div>
+          </Field>
+          <Field label="授权地址" className="sm:col-span-2"><Input value={provider.authorization_url} onChange={(e) => setProvider('authorization_url', e.target.value)} className="font-mono text-xs" /></Field>
+          <Field label="Token 地址" className="sm:col-span-2"><Input value={provider.token_url} onChange={(e) => setProvider('token_url', e.target.value)} className="font-mono text-xs" /></Field>
+          <Field label="用户信息地址" className="sm:col-span-2"><Input value={provider.user_info_url} onChange={(e) => setProvider('user_info_url', e.target.value)} className="font-mono text-xs" /></Field>
+          <Field label="Scopes"><Input value={provider.scopes} onChange={(e) => setProvider('scopes', e.target.value)} className="font-mono text-xs" /></Field>
+          <Field label="用户名字段" hint="支持 data.name 这类点路径；字段值必须与现有本地用户名一致，不会自动创建管理员"><Input value={provider.username_claim} onChange={(e) => setProvider('username_claim', e.target.value)} className="font-mono text-xs" /></Field>
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+function SMTPSettingsCard() {
+  const toast = useToast()
+  const loaded = useResource(() => api.settings.smtp(), [])
+  const [form, setForm] = useState<SMTPSettings | null>(null)
+  const [password, setPassword] = useState('')
+  const [recipient, setRecipient] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [testing, setTesting] = useState(false)
+  useEffect(() => { if (loaded.data) setForm(loaded.data) }, [loaded.data])
+  if (loaded.initial || !form) return <Loading />
+  const set = <K extends keyof SMTPSettings>(key: K, value: SMTPSettings[K]) => setForm((old) => old ? { ...old, [key]: value } : old)
+
+  async function save() {
+    setBusy(true)
+    try {
+      const saved = await api.settings.saveSMTP({ ...form!, password: password.trim() || undefined })
+      setForm(saved); setPassword(''); toast.success('SMTP 配置已保存')
+    } catch (err) { toast.error(err instanceof Error ? err.message : '保存失败') }
+    finally { setBusy(false) }
+  }
+  async function test() {
+    setTesting(true)
+    try { await api.settings.testSMTP(recipient); toast.success('测试邮件已发送') }
+    catch (err) { toast.error(err instanceof Error ? err.message : '发送失败') }
+    finally { setTesting(false) }
+  }
+
+  return (
+    <Card title="SMTP 服务器" description="保存连接参数后，可向指定地址发送真实测试邮件" actions={<Button variant="primary" icon={<Save size={14} />} loading={busy} onClick={save}>保存</Button>}>
+      {loaded.error && <ErrorNote>{loaded.error}</ErrorNote>}
+      <div className="space-y-5">
+        <Toggle checked={form.enabled} onChange={(v) => set('enabled', v)} label="启用当前 SMTP 配置" hint="同时需要在功能开关页面开启邮件通知总开关。" />
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="SMTP 主机"><Input value={form.host} onChange={(e) => set('host', e.target.value)} placeholder="smtp.example.com" /></Field>
+          <Field label="端口"><Input type="number" value={form.port} min={1} max={65535} onChange={(e) => set('port', Number(e.target.value))} /></Field>
+          <Field label="TLS 模式"><Select value={form.tls_mode} onChange={(e) => set('tls_mode', e.target.value as SMTPSettings['tls_mode'])}><option value="starttls">STARTTLS（通常 587）</option><option value="tls">隐式 TLS（通常 465）</option><option value="none">无加密</option></Select></Field>
+          <Field label="用户名"><Input value={form.username} onChange={(e) => set('username', e.target.value)} autoComplete="off" /></Field>
+          <Field label="密码" hint={form.has_password ? '已保存；留空表示不修改' : '尚未配置'} className="sm:col-span-2"><div className="flex items-center gap-2"><Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder={form.has_password ? '••••••••（已保存）' : ''} autoComplete="new-password" />{form.has_password && <Badge tone="success">已配置</Badge>}</div></Field>
+          <Field label="发件人名称"><Input value={form.from_name} onChange={(e) => set('from_name', e.target.value)} placeholder="Panel" /></Field>
+          <Field label="发件邮箱"><Input type="email" value={form.from_address} onChange={(e) => set('from_address', e.target.value)} placeholder="panel@example.com" /></Field>
+        </div>
+        <div className="rounded-cc-sm border border-cc-border bg-cc-subtle p-3">
+          <p className="mb-2 flex items-center gap-2 text-xs font-medium text-cc-fg"><Mail size={14} />发送测试邮件</p>
+          <div className="flex gap-2"><Input type="email" value={recipient} onChange={(e) => setRecipient(e.target.value)} placeholder="收件邮箱" /><Button loading={testing} disabled={!recipient || !form.enabled} onClick={test}>发送测试</Button></div>
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+function TwoFactorCard() {
+  const toast = useToast()
+  const status = useResource(() => api.auth.twoFactorStatus(), [])
+  const [setup, setSetup] = useState<{ secret: string; otpauth_uri: string } | null>(null)
+  const [code, setCode] = useState('')
+  const [password, setPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+  if (status.initial) return <Card title="双重验证"><Loading /></Card>
+
+  async function beginSetup() {
+    setBusy(true)
+    try { setSetup(await api.auth.setupTwoFactor()); setCode('') }
+    catch (err) { toast.error(err instanceof Error ? err.message : '生成密钥失败') }
+    finally { setBusy(false) }
+  }
+  async function enable() {
+    setBusy(true)
+    try { await api.auth.enableTwoFactor(code); toast.success('双重验证已启用'); setSetup(null); setCode(''); await status.reload() }
+    catch (err) { toast.error(err instanceof Error ? err.message : '验证失败') }
+    finally { setBusy(false) }
+  }
+  async function disable() {
+    setBusy(true)
+    try { await api.auth.disableTwoFactor(password, code); toast.success('双重验证已关闭'); setPassword(''); setCode(''); await status.reload() }
+    catch (err) { toast.error(err instanceof Error ? err.message : '关闭失败') }
+    finally { setBusy(false) }
+  }
+
+  return (
+    <Card title="验证器双重验证（TOTP）" description="登录密码通过后，还需要输入验证器应用当前显示的 6 位验证码" actions={<Badge tone={status.data?.enabled ? 'success' : 'neutral'}>{status.data?.enabled ? '已启用' : '未启用'}</Badge>}>
+      {status.error && <ErrorNote>{status.error}</ErrorNote>}
+      {status.data?.enabled ? (
+        <div className="space-y-4">
+          <div className="flex items-start gap-2 rounded-cc-sm bg-cc-success-subtle px-3 py-2 text-xs leading-relaxed text-cc-success"><ShieldCheck size={15} className="mt-px shrink-0" />账号已受动态验证码保护。关闭时必须同时验证当前密码和动态验证码。</div>
+          <div className="grid gap-4 sm:grid-cols-2"><Field label="当前密码"><Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" /></Field><Field label="动态验证码"><Input value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))} inputMode="numeric" autoComplete="one-time-code" className="font-mono" /></Field></div>
+          <Button variant="danger" loading={busy} disabled={!password || code.length !== 6} onClick={disable}>关闭双重验证</Button>
+        </div>
+      ) : setup ? (
+        <div className="space-y-4">
+          <p className="text-xs leading-relaxed text-cc-muted">在 Google Authenticator、Microsoft Authenticator、1Password 等应用中手动添加下面的密钥，然后输入生成的验证码完成绑定。</p>
+          <Field label="密钥"><div className="flex gap-2"><Input value={setup.secret} readOnly className="font-mono tracking-wider" /><Button icon={<Copy size={13} />} onClick={() => void navigator.clipboard.writeText(setup.secret)}>复制</Button></div></Field>
+          <Field label="otpauth URI" hint="支持 URI 导入的验证器可以直接使用"><Input value={setup.otpauth_uri} readOnly className="font-mono text-xs" /></Field>
+          <Field label="动态验证码"><Input value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))} inputMode="numeric" autoComplete="one-time-code" className="max-w-xs font-mono" /></Field>
+          <div className="flex gap-2"><Button variant="primary" loading={busy} disabled={code.length !== 6} onClick={enable}>验证并启用</Button><Button variant="ghost" onClick={() => { setSetup(null); setCode('') }}>取消</Button></div>
+        </div>
+      ) : (
+        <div className="flex items-center justify-between gap-4"><p className="text-xs leading-relaxed text-cc-muted">启用后，所有密码登录都会进入二步验证。密钥只在绑定过程中显示一次。</p><Button icon={<ShieldCheck size={14} />} loading={busy} onClick={beginSetup}>开始设置</Button></div>
+      )}
     </Card>
   )
 }

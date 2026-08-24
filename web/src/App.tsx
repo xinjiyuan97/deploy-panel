@@ -12,6 +12,8 @@ import LoginPage from './pages/Login'
 const DashboardPage = lazy(() => import('./pages/Dashboard'))
 const TerminalPage = lazy(() => import('./pages/Terminal'))
 const NginxPage = lazy(() => import('./pages/Nginx'))
+const NginxMonitorPage = lazy(() => import('./pages/NginxMonitor'))
+const InstallPage = lazy(() => import('./pages/Install'))
 const AppsPage = lazy(() => import('./pages/Apps'))
 const AppDetailPage = lazy(() => import('./pages/AppDetail'))
 const CronPage = lazy(() => import('./pages/Cron'))
@@ -48,12 +50,17 @@ export default function App() {
         <Routes>
           <Route path="/" element={<DashboardPage />} />
           <Route path="/terminal" element={<TerminalPage />} />
-          <Route path="/nginx" element={<NginxPage />} />
+          <Route path="/nginx" element={<Navigate to="/nginx/config" replace />} />
+          <Route path="/nginx/config" element={<NginxPage />} />
+          <Route path="/nginx/monitor" element={<NginxMonitorPage />} />
+          <Route path="/system" element={<Navigate to="/system/install" replace />} />
+          <Route path="/system/install" element={<InstallPage />} />
           <Route path="/apps" element={<AppsPage />} />
           <Route path="/apps/:name" element={<AppDetailPage />} />
           <Route path="/cron" element={<CronPage />} />
           <Route path="/agent" element={<AgentPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
+          <Route path="/settings" element={<Navigate to="/settings/general" replace />} />
+          <Route path="/settings/:section" element={<SettingsPage />} />
           {/* Unknown paths go home rather than showing a 404 shell: every route
               here is in the sidebar, so a miss is a stale bookmark. */}
           <Route path="*" element={<Navigate to="/" replace />} />

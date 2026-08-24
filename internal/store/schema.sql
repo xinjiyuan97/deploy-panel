@@ -27,6 +27,34 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 
+-- Per-user TOTP state lives outside users so existing installations can pick
+-- the feature up without a fragile ALTER TABLE migration. A row may exist
+-- while setup is pending; enabled remains 0 until the first code is verified.
+CREATE TABLE IF NOT EXISTS user_totp (
+    user_id     INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    secret      TEXT    NOT NULL,
+    enabled     INTEGER NOT NULL DEFAULT 0,
+    confirmed_at TEXT,
+    updated_at  TEXT    NOT NULL
+);
+
+-- Quick installs run asynchronously. Keeping the job and its bounded output in
+-- SQLite means the result remains visible after a browser refresh or restart.
+CREATE TABLE IF NOT EXISTS install_jobs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    package_id  TEXT    NOT NULL,
+    package_name TEXT   NOT NULL,
+    command     TEXT    NOT NULL,
+    status      TEXT    NOT NULL,
+    output      TEXT    NOT NULL DEFAULT '',
+    exit_code   INTEGER,
+    actor       TEXT    NOT NULL DEFAULT '',
+    started_at  TEXT,
+    finished_at TEXT,
+    created_at  TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_install_jobs_package ON install_jobs(package_id, id DESC);
+
 -- An "app" is one deployable binary fronted by one nginx upstream. It always has
 -- two slots (blue/green) on two fixed ports; a release is deployed into the idle
 -- slot and traffic is shifted by rewriting upstream weights.

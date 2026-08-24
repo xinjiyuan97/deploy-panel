@@ -24,9 +24,11 @@ import (
 	"github.com/xinjiyuan97/deployment/internal/auth"
 	"github.com/xinjiyuan97/deployment/internal/config"
 	"github.com/xinjiyuan97/deployment/internal/deploy"
+	"github.com/xinjiyuan97/deployment/internal/installer"
 	"github.com/xinjiyuan97/deployment/internal/nginxcfg"
 	"github.com/xinjiyuan97/deployment/internal/scheduler"
 	"github.com/xinjiyuan97/deployment/internal/store"
+	"github.com/xinjiyuan97/deployment/internal/systemsettings"
 	"github.com/xinjiyuan97/deployment/internal/terminal"
 	"github.com/xinjiyuan97/deployment/internal/webui"
 	"github.com/xinjiyuan97/deployment/web"
@@ -101,7 +103,11 @@ func run() error {
 
 	authSvc := auth.New(db, cfg.Session)
 	nginxMgr := nginxcfg.New(cfg.Nginx, db)
+	nginxMonitor := nginxcfg.NewMonitor(cfg, nginxMgr)
 	deploySvc := deploy.New(cfg.Deploy, db, nginxMgr)
+	settingsSvc := systemsettings.New(db)
+	installerSvc := installer.New(ctx, db)
+	defer installerSvc.Shutdown()
 	sched := scheduler.New(db, cfg.Terminal.Shell)
 	termSvc := terminal.New(cfg.Terminal, db)
 	agentRunner := agent.NewRunner(db, deploySvc, nginxMgr, sched, cfg.Terminal.Shell)
@@ -120,16 +126,19 @@ func run() error {
 	go purgeSessions(ctx, db, logger)
 
 	server := api.New(api.Options{
-		Config:    cfg,
-		Store:     db,
-		Auth:      authSvc,
-		Nginx:     nginxMgr,
-		Deploy:    deploySvc,
-		Scheduler: sched,
-		Terminal:  termSvc,
-		Agent:     agentRunner,
-		Logger:    logger,
-		Assets:    webui.Handler(web.Dist()),
+		Config:       cfg,
+		Store:        db,
+		Auth:         authSvc,
+		Nginx:        nginxMgr,
+		NginxMonitor: nginxMonitor,
+		Deploy:       deploySvc,
+		Installer:    installerSvc,
+		Settings:     settingsSvc,
+		Scheduler:    sched,
+		Terminal:     termSvc,
+		Agent:        agentRunner,
+		Logger:       logger,
+		Assets:       webui.Handler(web.Dist()),
 	})
 
 	httpServer := &http.Server{

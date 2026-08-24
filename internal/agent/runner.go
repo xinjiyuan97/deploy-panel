@@ -65,12 +65,21 @@ type ToolApproval struct {
 }
 
 type uiMessage struct {
-	Role  string `json:"role"`
-	Parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"parts"`
-	Content string `json:"content"`
+	Role    string   `json:"role"`
+	Parts   []uiPart `json:"parts"`
+	Content string   `json:"content"`
+}
+
+// uiPart covers the two part kinds the composer can produce. Everything else
+// (reasoning, tool, a2ui) only ever flows server → client.
+type uiPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+
+	// File parts, as produced by useAttachments in inline mode.
+	URL       string `json:"url"`
+	MediaType string `json:"mediaType"`
+	Name      string `json:"name"`
 }
 
 func (m uiMessage) text() string {
@@ -84,6 +93,16 @@ func (m uiMessage) text() string {
 		}
 	}
 	return b.String()
+}
+
+func (m uiMessage) files() []filePart {
+	out := make([]filePart, 0, len(m.Parts))
+	for _, p := range m.Parts {
+		if p.Type == "file" && p.URL != "" {
+			out = append(out, filePart{URL: p.URL, MediaType: p.MediaType, Name: p.Name})
+		}
+	}
+	return out
 }
 
 // Run streams one assistant turn.
@@ -106,7 +125,7 @@ func (r *Runner) Run(ctx context.Context, w emitTarget, req ChatRequest, actor s
 		convID = newID()
 	}
 	if _, err := r.store.ConversationByID(ctx, convID); err != nil {
-		title := firstLine(lastUserText(req.Messages), 40)
+		title := firstLine(lastUserMessage(req.Messages).text(), 40)
 		if _, err := r.store.CreateConversation(ctx, convID, title, "ops"); err != nil {
 			emitter.Fail("创建会话失败: " + err.Error())
 			return
@@ -141,18 +160,35 @@ func (r *Runner) Run(ctx context.Context, w emitTarget, req ChatRequest, actor s
 			return
 		}
 	} else {
-		userText := lastUserText(req.Messages)
-		if strings.TrimSpace(userText) == "" {
+		last := lastUserMessage(req.Messages)
+		userText := last.text()
+		files := processFileParts(last.files())
+
+		// A message carrying only an attachment is a legitimate turn ("看看这个"
+		// with a screenshot), so emptiness is judged after the files are folded in.
+		if strings.TrimSpace(userText) == "" && len(files.TextBlocks) == 0 && len(files.Images) == 0 {
 			emitter.Fail("消息内容为空")
 			return
 		}
-		msg := Msg{Role: "user", Content: userText}
+
+		msg := Msg{
+			Role:        "user",
+			Content:     composeUserContent(userText, files),
+			Attachments: files.Images,
+		}
 		history = append(history, msg)
 		if err := r.persist(ctx, convID, msg); err != nil {
 			emitter.Fail("保存消息失败: " + err.Error())
 			return
 		}
+		// The title comes from what the operator typed, not from an inlined log.
 		_ = r.store.TouchConversation(ctx, convID, firstLine(userText, 40))
+
+		// Refusals are surfaced in the stream so a skipped file is visible
+		// immediately rather than inferred from a strange answer.
+		for _, note := range files.Notes {
+			_ = emitter.Emit(Event{Type: "error", Error: note})
+		}
 	}
 
 	provider := settings.BuildProvider()
@@ -489,6 +525,16 @@ func (r *Runner) UIMessages(ctx context.Context, convID string) ([]map[string]an
 		if m.Reasoning != "" {
 			parts = append(parts, map[string]any{"type": "reasoning", "text": m.Reasoning})
 		}
+		// Images are rebuilt as data URLs so a reopened conversation shows the
+		// screenshot the question was about, not just the question.
+		for _, att := range m.Attachments {
+			parts = append(parts, map[string]any{
+				"type":      "file",
+				"url":       "data:" + att.MediaType + ";base64," + att.Data,
+				"mediaType": att.MediaType,
+				"name":      att.Filename,
+			})
+		}
 		if m.Content != "" {
 			parts = append(parts, map[string]any{"type": "text", "text": m.Content})
 		}
@@ -565,13 +611,25 @@ func parseArgs(raw string) map[string]any {
 	return out
 }
 
-func lastUserText(messages []uiMessage) string {
+func lastUserMessage(messages []uiMessage) uiMessage {
 	for i := len(messages) - 1; i >= 0; i-- {
 		if messages[i].Role == "user" {
-			return messages[i].text()
+			return messages[i]
 		}
 	}
-	return ""
+	return uiMessage{}
+}
+
+// composeUserContent stitches the typed text together with any inlined text
+// attachments. Images are not mentioned here — they travel as real image blocks
+// and the model sees them directly.
+func composeUserContent(text string, files attachmentResult) string {
+	sections := make([]string, 0, len(files.TextBlocks)+1)
+	if trimmed := strings.TrimSpace(text); trimmed != "" {
+		sections = append(sections, trimmed)
+	}
+	sections = append(sections, files.TextBlocks...)
+	return strings.Join(sections, "\n\n")
 }
 
 func firstLine(s string, max int) string {

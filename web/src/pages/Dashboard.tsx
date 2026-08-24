@@ -118,7 +118,7 @@ export default function DashboardPage() {
         >
           <Output text={data.nginx_test || '（nginx -t 无输出）'} className="max-h-40" />
           <Link
-            to="/nginx"
+            to="/nginx/config"
             className="mt-3 inline-block text-xs text-cc-accent hover:underline"
           >
             打开配置管理 →
